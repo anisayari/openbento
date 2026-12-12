@@ -90,7 +90,7 @@ const PreviewPage: React.FC = () => {
           const BrandIcon = option.brandIcon;
           const FallbackIcon = option.icon;
           const url = buildSocialUrl(account.platform, account.handle);
-          const showCount = profile.showFollowerCount && account.followerCount;
+          const showCount = profile.showFollowerCount && account.followerCount != null;
           return (
             <a
               key={account.platform}

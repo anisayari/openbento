@@ -780,7 +780,11 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
                 {isSidebarOpen ? <Eye size={16} /> : <Layout size={16} />}
                 <span className="hidden sm:inline">{isSidebarOpen ? 'Close editor' : 'Edit'}</span>
               </button>
-              <button type="button" onClick={() => { closeSidebar(); setShowSettingsModal(true); }}
+              <button type="button" onClick={() => {
+                pendingImport.current?.abort();
+                closeSidebar();
+                setShowSettingsModal(true);
+              }}
                 className="builder-tool" aria-label="Open settings" title="Open settings">
                 <Settings size={16} /><span className="hidden sm:inline">Settings</span>
               </button>
@@ -921,7 +925,7 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
                       const BrandIcon = option.brandIcon;
                       const FallbackIcon = option.icon;
                       const url = buildSocialUrl(account.platform, account.handle);
-                      const showCount = profile.showFollowerCount && account.followerCount;
+                      const showCount = profile.showFollowerCount && account.followerCount != null;
                       return (
                         <a
                           key={account.platform}
@@ -984,7 +988,7 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
                                                   const BrandIcon = option.brandIcon;
                                                   const FallbackIcon = option.icon;
                                                   const url = buildSocialUrl(account.platform, account.handle);
-                                                  const showCount = profile.showFollowerCount && account.followerCount;
+                                                  const showCount = profile.showFollowerCount && account.followerCount != null;
                                                   return (
                                                     <a
                                                       key={account.platform}
@@ -1213,6 +1217,7 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
       {showSettingsModal && (
         <React.Suspense fallback={<div role="status">Loading settings...</div>}>
           <SettingsModal
+            key={activeBento?.id}
             isOpen
             onClose={() => setShowSettingsModal(false)}
             profile={profile}

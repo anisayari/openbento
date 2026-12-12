@@ -78,6 +78,12 @@ Use **Export as JSON** to back up an editable project. Importing the file create
 
 Opening a project from **My Bentos** reloads its latest saved version. If the project changed while the menu was open, deletion stops so you can review it first. Switching projects or editing the current one while a JSON file is being read cancels that import. Select the file again when you are ready.
 
+Use UTF-8 for backup files. Import and **Raw JSON** both convert explicit version 1 grids to the nine-column layout, including tall blocks. Files without a grid version retain their existing coordinates.
+
+Enter a whole number for followers, including zero, or clear the field to hide the count. Pasted counts such as `1,234` or `1 234` are accepted. Invalid entries leave the last count unchanged. Older backups containing a missing count saved as `null` can be restored.
+
+The **Raw JSON** draft stays in the settings dialog while you switch tabs. **Apply Changes** keeps independent edits from other tabs in the dialog and asks before replacing conflicting fields. Lists such as blocks and social accounts are compared as a whole. **Reload current settings** discards your JSON edits after confirmation. Apply changes before leaving the editor. Closing the dialog cancels unfinished profile image reads.
+
 In a social block, select **YouTube**, enter your channel ID (24 characters starting with `UC`) and use **Fetch latest videos**. Changing the ID removes videos cached for the previous channel. Closing the editor cancels a pending refresh or image read. Delayed results cannot replace a newer title or another project's blocks.
 
 Use **Deploy** to download a public site. Choose the target, unzip the archive and follow its `DEPLOY.md`. The archive contains only the generated site and deployment files. Uploaded images travel with the page. External image URLs, social icons, maps and fresh YouTube data still require a connection. Local previews and pages opened directly from disk do not send analytics events.

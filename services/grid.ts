@@ -10,21 +10,12 @@ export const clamp = (value: number, min: number, max: number) => Math.min(max, 
 // Old blocks had colSpan 1-3, new blocks use colSpan 1-9
 // Regular blocks (not SOCIAL_ICON) should take 3x3 cells minimum
 export const migrateBlocksToNewGrid = (blocks: BlockData[]): BlockData[] => {
-  const needsMigration = blocks.some(b => {
-    // SOCIAL_ICON and SPACER with 9 cols are already new format
-    if (b.type === BlockType.SOCIAL_ICON) return false;
-    if (b.type === BlockType.SPACER && b.colSpan === 9) return false;
-    // If colSpan is 1, 2, or 3 for a regular block, it's old format
-    // New format regular blocks have colSpan of 3, 6, or 9
-    return b.colSpan <= 3 && b.rowSpan <= 3;
-  });
-
-  if (!needsMigration) return blocks;
-
+  // The caller has already checked gridVersion. A tall old block still
+  // occupies a three-column grid, even when every rowSpan is greater than 3.
   return blocks.map(block => {
-    // Skip new-format blocks
-    if (block.type === BlockType.SOCIAL_ICON) return block;
-    if (block.type === BlockType.SPACER && block.colSpan === 9) return block;
+    if (block.type === BlockType.SOCIAL_ICON || block.colSpan > 3 || (block.gridColumn ?? 1) > 3) {
+      return block;
+    }
 
     // Migrate old format: multiply dimensions by 3
     const newColSpan = Math.min(block.colSpan * 3, 9);

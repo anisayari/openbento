@@ -3,7 +3,8 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { Plus, Settings, Trash2, Upload, X, Code, User, Share2, BarChart3, CheckCircle, AlertCircle, Loader2, Database } from 'lucide-react';
 import type { SocialAccount, SocialPlatform, UserProfile, BlockData } from '../types';
 import { avatarSource } from '../constants';
-import { parseBentoJSON } from '../services/storageService';
+import { GRID_VERSION } from '../services/storageService';
+import { parseFollowerCount, resolveConfigDraft } from '../services/configDraft';
 import { isPublicKey, projectRefFromUrl } from '../services/analytics';
 import ImageCropModal from './ImageCropModal';
 import { buildSocialUrl, getSocialPlatformOption, SOCIAL_PLATFORM_OPTIONS, formatFollowerCount } from '../socialPlatforms';
@@ -46,9 +47,13 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
   const [isAddingSocial, setIsAddingSocial] = useState(false);
   const [newPlatform, setNewPlatform] = useState<SocialPlatform>('instagram');
   const [newHandle, setNewHandle] = useState('');
+  const [invalidCount, setInvalidCount] = useState<SocialPlatform | null>(null);
 
   // JSON editor state
-  const [jsonText, setJsonText] = useState('');
+  const [jsonDraft, setJsonDraft] = useState<{ base: string; text: string } | null>(null);
+  const currentJSON = React.useMemo(() => activeTab !== 'json' ? '' : JSON.stringify({
+    name: bentoName || 'My Bento', profile, blocks: blocks || [], gridVersion: GRID_VERSION,
+  }, null, 2), [activeTab, bentoName, profile, blocks]);
   const [jsonError, setJsonError] = useState<string | null>(null);
 
   // Supabase Analytics state
@@ -58,6 +63,36 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
   const [setupLoading, setSetupLoading] = useState(false);
   const [setupResult, setSetupResult] = useState<{ ok: boolean; message: string; logs?: string[] } | null>(null);
   const [savedConfig, setSavedConfig] = useState<{ projectUrl?: string; anonKey?: string } | null>(null);
+
+  const uploads = useRef<Partial<Record<'avatar' | 'background', FileReader>>>({});
+  const mounted = useRef(false);
+  const cancelUpload = React.useCallback((field: 'avatar' | 'background') => {
+    const reader = uploads.current[field];
+    delete uploads.current[field];
+    reader?.abort();
+  }, []);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      cancelUpload('avatar');
+      cancelUpload('background');
+    };
+  }, [cancelUpload]);
+
+  const dirty = jsonDraft !== null;
+  const requestClose = React.useCallback(() => {
+    if (!dirty || confirm('Discard unapplied JSON changes and close settings?')) onClose();
+  }, [dirty, onClose]);
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [dirty]);
 
   useLayoutEffect(() => {
     if (!isOpen) return;
@@ -78,7 +113,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
       if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
       if (event.key === 'Escape') {
         event.preventDefault();
-        onClose();
+        requestClose();
       } else if (event.key === 'Tab') {
         const first = closeRef.current;
         const last = footerRef.current;
@@ -91,7 +126,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
     };
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, pendingAvatarSrc, onClose]);
+  }, [isOpen, pendingAvatarSrc, requestClose]);
 
   // Opening the tab must never enable tracking or replace the active site's configuration.
   useEffect(() => {
@@ -131,6 +166,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
         });
         if (!response.ok || !(await response.json()).ok) throw new Error('Could not save local configuration.');
       }
+      if (!mounted.current) return;
       setSavedConfig({ projectUrl, anonKey });
       setProfile(prev => ({ ...prev, analytics: { enabled: true, supabaseUrl: projectUrl, anonKey } }));
       setSetupResult({ ok: true, message: 'Configuration applied.' });
@@ -156,19 +192,19 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
 
       const data = await res.json();
 
+      if (!mounted.current) return;
       if (data.ok) {
         setSetupResult({ ok: true, message: 'Database setup complete!', logs: data.logs });
         setSavedConfig(data.config);
         setSupabaseDbPassword(''); // Clear password after success
-        // Update profile
-        setProfile({
-          ...profile,
+        setProfile(previous => ({
+          ...previous,
           analytics: {
             enabled: true,
             supabaseUrl: supabaseProjectUrl,
             anonKey: supabaseAnonKey,
           }
-        });
+        }));
       } else {
         setSetupResult({ ok: false, message: data.error || 'Setup failed', logs: data.logs });
       }
@@ -180,19 +216,6 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const socialAccounts = profile.socialAccounts || [];
-
-  // Update JSON text when modal opens or data changes
-  useEffect(() => {
-    if (isOpen && activeTab === 'json') {
-      const fullConfig = {
-        name: bentoName || 'My Bento',
-        profile,
-        blocks: blocks || [],
-      };
-      setJsonText(JSON.stringify(fullConfig, null, 2));
-      setJsonError(null);
-    }
-  }, [isOpen, activeTab, profile, blocks, bentoName]);
 
   // Only move focus when starting a new account, not when revisiting the tab.
   useEffect(() => {
@@ -227,6 +250,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const removeSocialAccount = (platform: SocialPlatform) => {
+    if (invalidCount === platform) setInvalidCount(null);
     setProfile({
       ...profile,
       socialAccounts: socialAccounts.filter(acc => acc.platform !== platform),
@@ -244,7 +268,9 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const updateFollowerCount = (platform: SocialPlatform, count: string) => {
-    const numCount = count ? parseInt(count.replace(/\D/g, ''), 10) : undefined;
+    const numCount = parseFollowerCount(count);
+    setInvalidCount(numCount === null ? platform : null);
+    if (numCount === null) return;
     setProfile({
       ...profile,
       socialAccounts: socialAccounts.map(acc =>
@@ -253,43 +279,62 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
     });
   };
 
-  const handleAvatarUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+  const readImage = (field: 'avatar' | 'background', input: HTMLInputElement) => {
+    const file = input.files?.[0];
+    input.value = '';
     if (!file) return;
-
+    cancelUpload(field);
     const reader = new FileReader();
-    reader.onloadend = () => {
-      const result = typeof reader.result === 'string' ? reader.result : null;
-      if (!result) return;
-      setPendingAvatarSrc(result);
+    uploads.current[field] = reader;
+    reader.onload = () => {
+      if (uploads.current[field] !== reader) return;
+      delete uploads.current[field];
+      const result = reader.result;
+      if (typeof result !== 'string') return;
+      if (field === 'avatar') setPendingAvatarSrc(result);
+      else {
+        setProfile(previous => previous.backgroundImage === profile.backgroundImage
+          ? { ...previous, backgroundImage: result } : previous);
+      }
+    };
+    reader.onerror = () => {
+      if (uploads.current[field] !== reader) return;
+      delete uploads.current[field];
+      alert('Could not read the image. Please try again.');
     };
     reader.readAsDataURL(file);
-
-    try {
-      e.target.value = '';
-    } catch {
-      // ignore
-    }
   };
 
-  const resetAvatar = () => setProfile({ ...profile, avatarUrl: '' });
+  const setAvatar = (avatarUrl: string) => {
+    cancelUpload('avatar');
+    setProfile(previous => ({ ...previous, avatarUrl }));
+  };
+
+  const setBackground = (backgroundImage?: string) => {
+    cancelUpload('background');
+    setProfile(previous => ({ ...previous, backgroundImage }));
+  };
+
+  const setBackgroundColor = (backgroundColor: string) => {
+    cancelUpload('background');
+    setProfile(previous => ({ ...previous, backgroundColor, backgroundImage: undefined }));
+  };
 
   const handleJsonSave = () => {
+    if (!jsonDraft) return;
     try {
-      const parsed = parseBentoJSON(JSON.parse(jsonText));
-
-      // Apply changes
-      if (parsed.name && onBentoNameChange) {
-        onBentoNameChange(parsed.name);
-      }
-      setProfile(parsed.profile);
-      if (onBlocksChange) {
-        onBlocksChange(parsed.blocks);
-      }
-
+      const { config, conflict } = resolveConfigDraft(jsonDraft.base, jsonDraft.text, currentJSON);
+      if (conflict && !confirm('Some settings changed in both places. Replace the conflicting fields with your JSON edits?')) return;
+      cancelUpload('avatar');
+      cancelUpload('background');
+      if (config.name) onBentoNameChange?.(config.name);
+      setProfile(config.profile);
+      setInvalidCount(null);
+      onBlocksChange?.(config.blocks);
+      setJsonDraft(null);
       setJsonError(null);
     } catch (e) {
-      setJsonError(`JSON Parse Error: ${(e as Error).message}`);
+      setJsonError((e as Error).message);
     }
   };
 
@@ -346,7 +391,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
               <button
                 ref={closeRef}
                 type="button"
-                onClick={onClose}
+                onClick={requestClose}
                 className="p-2 hover:bg-gray-100 rounded-full text-gray-500 transition-colors"
                 aria-label="Close settings"
               >
@@ -429,7 +474,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                           type="file"
                           className="hidden"
                           accept="image/*"
-                          onChange={handleAvatarUpload}
+                          onChange={e => readImage('avatar', e.currentTarget)}
                         />
                         <div className="mt-3 flex gap-2">
                           <button
@@ -442,7 +487,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                           </button>
                           <button
                             type="button"
-                            onClick={resetAvatar}
+                            onClick={() => setAvatar('')}
                             className="px-3 py-2 rounded-xl bg-gray-50 border border-gray-200 text-xs font-bold text-gray-700 hover:bg-gray-100 transition-colors"
                           >
                             Reset
@@ -466,7 +511,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                           <input
                             id={`${settingsId}-avatar`}
                             value={avatarSource(profile.avatarUrl)}
-                            onChange={(e) => setProfile({ ...profile, avatarUrl: e.target.value })}
+                            onChange={e => setAvatar(e.target.value)}
                             className="w-full bg-gray-50 border border-gray-200 rounded-xl p-3 focus:ring-2 focus:ring-black/5 focus:border-black focus:outline-none transition-all font-mono text-xs text-gray-700"
                             placeholder="/images/avatar.jpg or https://..."
                           />
@@ -576,7 +621,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                             type="color"
                             id={`${settingsId}-color`}
                             value={profile.backgroundColor || '#F7F7F7'}
-                            onChange={(e) => setProfile({ ...profile, backgroundColor: e.target.value, backgroundImage: undefined })}
+                            onChange={(e) => setBackgroundColor(e.target.value)}
                             className="w-12 h-12 rounded-xl border-2 border-gray-200 cursor-pointer hover:border-violet-400 transition-colors"
                             title="Open color picker"
                           />
@@ -593,7 +638,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                               onChange={(e) => {
                                 let val = e.target.value.replace(/[^0-9a-fA-F]/g, '').slice(0, 6);
                                 if (val.length >= 3) {
-                                  setProfile({ ...profile, backgroundColor: `#${val}`, backgroundImage: undefined });
+                                  setBackgroundColor(`#${val}`);
                                 }
                               }}
                               placeholder="F7F7F7"
@@ -617,7 +662,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                           <button
                             key={color}
                             type="button"
-                            onClick={() => setProfile({ ...profile, backgroundColor: color, backgroundImage: undefined })}
+                            onClick={() => setBackgroundColor(color)}
                             className={`w-7 h-7 rounded-lg border-2 transition-all ${
                               profile.backgroundColor === color && !profile.backgroundImage
                                 ? 'border-violet-500 scale-110 shadow-md'
@@ -638,7 +683,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                           type="text"
                           id={`${settingsId}-background`}
                           value={profile.backgroundImage || ''}
-                          onChange={(e) => setProfile({ ...profile, backgroundImage: e.target.value || undefined })}
+                          onChange={e => setBackground(e.target.value || undefined)}
                           placeholder="https://example.com/image.jpg"
                           className="min-w-0 flex-1 px-3 py-2 border border-gray-200 rounded-lg text-sm focus:ring-2 focus:ring-violet-500 focus:border-transparent"
                         />
@@ -649,22 +694,13 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                             accept="image/*"
                             aria-label="Upload background image"
                             className="sr-only"
-                            onChange={(e) => {
-                              const file = e.target.files?.[0];
-                              if (file) {
-                                const reader = new FileReader();
-                                reader.onload = () => {
-                                  setProfile({ ...profile, backgroundImage: reader.result as string });
-                                };
-                                reader.readAsDataURL(file);
-                              }
-                            }}
+                            onChange={e => readImage('background', e.currentTarget)}
                           />
                         </label>
                         {profile.backgroundImage && (
                           <button
                             type="button"
-                            onClick={() => setProfile({ ...profile, backgroundImage: undefined })}
+                            onClick={() => setBackground()}
                             className="px-3 py-2 bg-red-50 hover:bg-red-100 rounded-lg text-red-600 transition-colors"
                             title="Remove background image"
                           >
@@ -767,12 +803,18 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                             <input
                               type="text"
                               aria-label={`${option.label} followers`}
-                              value={account.followerCount || ''}
+                              inputMode="numeric"
+                              aria-invalid={invalidCount === account.platform}
+                              value={account.followerCount ?? ''}
                               onChange={(e) => updateFollowerCount(account.platform, e.target.value)}
                               placeholder="Followers"
                               className="w-full text-xs text-gray-500 bg-gray-50 border border-gray-200 rounded-lg px-2 py-1 text-right focus:outline-none focus:ring-1 focus:ring-violet-500"
                             />
-                            {account.followerCount && (
+                            {invalidCount === account.platform ? (
+                              <p role="alert" className="break-words text-xs text-red-700 mt-1">
+                                Enter a whole number from 0 to 9,007,199,254,740,991.
+                              </p>
+                            ) : account.followerCount != null && (
                               <p className="text-[9px] text-gray-400 text-right mt-0.5">{formatFollowerCount(account.followerCount)}</p>
                             )}
                           </div>
@@ -1023,16 +1065,30 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <h3 className="text-xs font-bold text-gray-400 uppercase tracking-wider">Raw Configuration</h3>
-                      <p className="text-xs text-gray-400 mt-1">Edit the JSON directly. Be careful!</p>
+                      <p className="text-xs text-gray-600 mt-1">Changes remain in this dialog until you apply them.</p>
                     </div>
                     <button
                       type="button"
                       onClick={handleJsonSave}
-                      className="px-4 py-2 bg-violet-600 text-white rounded-lg text-xs font-semibold hover:bg-violet-700 transition-colors"
+                      disabled={!jsonDraft}
+                      className="disabled:opacity-50 px-4 py-2 bg-violet-600 text-white rounded-lg text-xs font-semibold hover:bg-violet-700 transition-colors"
                     >
                       Apply Changes
                     </button>
                   </div>
+
+                  {jsonDraft && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-gray-700">
+                      <p role="status">{jsonDraft.base !== currentJSON
+                        ? 'Settings changed since you started editing. Unrelated changes will be kept.'
+                        : 'Unapplied JSON changes'}</p>
+                      <button type="button" className="underline" onClick={() => {
+                        if (!confirm('Discard JSON edits and reload the current configuration?')) return;
+                        setJsonDraft(null);
+                        setJsonError(null);
+                      }}>Reload current settings</button>
+                    </div>
+                  )}
 
                   {jsonError && (
                     <div role="alert" className="p-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-600">
@@ -1042,8 +1098,12 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
 
                   <textarea
                     aria-label="Raw Configuration"
-                    value={jsonText}
-                    onChange={(e) => setJsonText(e.target.value)}
+                    value={jsonDraft?.text ?? currentJSON}
+                    onChange={event => {
+                      const text = event.target.value;
+                      setJsonDraft(previous => text === currentJSON ? null : { base: previous?.base ?? currentJSON, text });
+                      setJsonError(null);
+                    }}
                     className="w-full h-[400px] bg-gray-900 text-green-400 font-mono text-xs p-4 rounded-xl border-0 focus:ring-2 focus:ring-violet-500 focus:outline-none resize-none"
                     spellCheck={false}
                   />
@@ -1062,10 +1122,13 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {/* Footer */}
             <div className="shrink-0 p-2 sm:p-6 sm:pt-4 [@media(max-height:440px)]:py-1 border-t border-gray-100">
+              {dirty && activeTab !== 'json' && (
+                <p role="status" className="mb-2 text-sm text-gray-700">Raw JSON has unapplied changes.</p>
+              )}
               <button
                 ref={footerRef}
                 type="button"
-                onClick={onClose}
+                onClick={requestClose}
                 className="w-full py-3 bg-gray-900 text-white rounded-xl font-bold hover:bg-black transition-colors shadow-sm"
               >
                 Close

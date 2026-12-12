@@ -9,6 +9,7 @@ import {
   byPosition, ensureBlocksHavePositions, getOccupiedCells, migrateBlocksToNewGrid, reflowGrid, resolveOverlaps,
 } from '../services/grid';
 import { applyMediaPatch, changeChannel } from '../services/editorChanges';
+import { parseFollowerCount, resolveConfigDraft } from '../services/configDraft';
 import { avatarSource, AVATAR_PLACEHOLDER } from '../constants';
 import { isPublicKey, projectRefFromUrl } from '../services/analytics';
 import { analyticsQuery, EVENT_LIMIT, parseAnalyticsRows } from '../services/analyticsQuery';
@@ -335,9 +336,9 @@ test('an aborted file import never creates a project or changes the active ID', 
   mockStorage();
   const original = createBento('Original');
   const request = new AbortController();
-  const file = { text: async () => {
+  const file = { arrayBuffer: async () => {
     request.abort();
-    return JSON.stringify(example());
+    return new TextEncoder().encode(JSON.stringify(example())).buffer;
   } } as File;
   await assert.rejects(loadBentoFromFile(file, request.signal), { name: 'AbortError' });
   assert.equal(getAllBentos().length, 1);
@@ -362,4 +363,98 @@ test('changing a channel removes only the former feed details and keeps custom t
   assert.equal(custom.title, 'My title');
   assert.equal(custom.subtext, 'Description');
   assert.equal(custom.content, 'My URL');
+});
+
+test('legacy tall blocks migrate once through file import, raw settings and re-export', async () => {
+  mockStorage();
+  const original = {
+    ...example(), name: 'Café 漢字', gridVersion: 1,
+    blocks: [{ id: 'legacy', type: BlockType.TEXT, gridColumn: 2, gridRow: 3, colSpan: 1, rowSpan: 5 }],
+  };
+  const expected = { ...original.blocks[0], gridColumn: 4, gridRow: 7, colSpan: 3, rowSpan: 15 };
+  const file = new File(['\ufeff' + JSON.stringify(original)], 'old.json');
+  const opened = await loadBentoFromFile(file);
+  assert.equal(opened.name, original.name);
+  assert.equal(opened.data.gridVersion, 2);
+  assert.deepEqual({ ...opened.data.blocks[0], id: 'legacy' }, expected);
+  const reopened = importBentoFromJSON(exportBentoToJSON(opened));
+  assert.deepEqual({ ...reopened.data.blocks[0], id: 'legacy' }, expected);
+  assert.deepEqual(parseBentoJSON({ ...original, gridVersion: 2 }).blocks, original.blocks);
+  const raw = JSON.stringify(example());
+  assert.deepEqual(resolveConfigDraft(raw, JSON.stringify(original), raw).config.blocks, [expected]);
+});
+
+test('invalid UTF-8 cannot silently replace profile text or switch the active project', async () => {
+  mockStorage();
+  const current = createBento('Original');
+  const bad = new File(['{"name":"', new Uint8Array([0xff]), '","profile":{},"blocks":[]}'], 'bad.json');
+  await assert.rejects(loadBentoFromFile(bad), /UTF-8/);
+  assert.equal(getActiveBentoId(), current.id);
+  assert.deepEqual(getAllBentos().map(bento => bento.id), [current.id]);
+});
+
+test('a pasted follower count stays exact, with distinct zero, empty and invalid values', () => {
+  assert.equal(parseFollowerCount('0'), 0);
+  assert.equal(parseFollowerCount('  '), undefined);
+  for (const count of ['1,234,567', '1 234 567', '1\u202f234\u202f567', '1234567']) {
+    assert.equal(parseFollowerCount(count), 1234567);
+  }
+  assert.equal(parseFollowerCount('9007199254740991'), Number.MAX_SAFE_INTEGER);
+  for (const count of ['abc', '1.2k', '1e5', '-10', '1,2', '9007199254740993']) {
+    assert.equal(parseFollowerCount(count), null);
+  }
+});
+
+test('backups containing a legacy null follower count remain recoverable without mutating them', () => {
+  mockStorage();
+  const data = example();
+  const account = data.profile.socialAccounts![0];
+  const copy = (followerCount: unknown) => ({
+    ...data, profile: { ...data.profile, socialAccounts: [{ ...account, followerCount }] },
+  });
+  const old = copy(null);
+  const restored = importBentoFromJSON(old);
+  assert.deepEqual(restored.data.profile.socialAccounts, [{ platform: account.platform, handle: account.handle }]);
+  assert.equal(old.profile.socialAccounts[0].followerCount, null);
+  const next = importBentoFromJSON(exportBentoToJSON(restored));
+  assert.deepEqual(next.data.profile, restored.data.profile);
+  assert.equal(parseBentoJSON(copy(0)).profile.socialAccounts![0].followerCount, 0);
+  for (const bad of ['abc', -1, 0.1, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => importBentoFromJSON(copy(bad)), /follower count/);
+  }
+  assert.equal(getActiveBentoId(), next.id);
+});
+
+test('unapplied JSON can merge independent changes to the live profile and project', () => {
+  const initial = { ...example(), name: 'Initial' };
+  const live = structuredClone(initial);
+  live.name = 'Renamed';
+  live.profile.avatarUrl = 'local.png';
+  live.blocks[0].title = 'New block title';
+  const typed = structuredClone(initial);
+  typed.profile.bio = 'Été';
+  const { config, conflict } = resolveConfigDraft(
+    JSON.stringify(initial), JSON.stringify(typed), JSON.stringify(live),
+  );
+  assert.equal(conflict, false);
+  assert.deepEqual(config, { ...live, profile: { ...live.profile, bio: 'Été' } });
+  assert.equal(initial.profile.bio, 'A & B\nDesign');
+});
+
+test('conflicting JSON fields and reordered blocks require review and never combine array indices', () => {
+  const initial = example();
+  const typed = structuredClone(initial);
+  typed.profile.bio = 'JSON';
+  typed.blocks[0].imageUrl = 'local.png';
+  const live = structuredClone(initial);
+  live.profile.name = 'Live name';
+  live.profile.bio = 'Newer bio';
+  live.blocks.unshift({ ...live.blocks[0], id: 'newer', title: 'Added before the edited block' });
+  const result = resolveConfigDraft(JSON.stringify(initial), JSON.stringify(typed), JSON.stringify(live));
+  assert.equal(result.conflict, true);
+  assert.equal(result.config.profile.name, 'Live name');
+  assert.equal(result.config.profile.bio, 'JSON');
+  assert.deepEqual(result.config.blocks, typed.blocks);
+  assert.equal(live.blocks[0].id, 'newer');
+  assert.throws(() => resolveConfigDraft(JSON.stringify(initial), '{partial', JSON.stringify(live)));
 });

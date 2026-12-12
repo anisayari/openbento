@@ -1,5 +1,5 @@
 import { SavedBento, SiteData, BlockType, BlockData, UserProfile } from '../types';
-import { MAX_GRID_ROW } from './grid';
+import { MAX_GRID_ROW, migrateBlocksToNewGrid } from './grid';
 
 const STORAGE_KEY = 'openbento_bentos';
 const ACTIVE_BENTO_KEY = 'openbento_active_bento';
@@ -78,7 +78,10 @@ export const parseBentoJSON = (input: unknown): SiteData & { name?: string } => 
       if (!isObject(account) || typeof account.platform !== 'string' || typeof account.handle !== 'string') {
         throw new Error('Invalid social account.');
       }
-      assertFields(account, ['followerCount'], 'number');
+      // Older editors serialized failed number conversions as null.
+      if (account.followerCount != null && !inRange(account.followerCount, 0, Number.MAX_SAFE_INTEGER)) {
+        throw new Error('Invalid follower count.');
+      }
     }
   }
   if (p.analytics !== undefined) {
@@ -116,7 +119,7 @@ export const parseBentoJSON = (input: unknown): SiteData & { name?: string } => 
   const profile = p as unknown as UserProfile;
   return {
     name: input.name as string | undefined,
-    gridVersion: typeof input.gridVersion === 'number' ? input.gridVersion : GRID_VERSION,
+    gridVersion: GRID_VERSION,
     profile: {
       ...profile,
       name: profile.name ?? 'My Bento',
@@ -126,9 +129,14 @@ export const parseBentoJSON = (input: unknown): SiteData & { name?: string } => 
       primaryColor: profile.primaryColor ?? 'blue',
       showBranding: profile.showBranding ?? true,
       analytics: profile.analytics ?? { enabled: false, supabaseUrl: '' },
-      socialAccounts: profile.socialAccounts ?? [],
+      socialAccounts: (profile.socialAccounts ?? []).map(account => {
+        if (account.followerCount !== null) return account;
+        const { followerCount: ignored, ...rest } = account;
+        return rest;
+      }),
     },
-    blocks,
+    // Raw settings and file imports must both migrate exactly once.
+    blocks: input.gridVersion === 1 ? migrateBlocksToNewGrid(blocks) : blocks,
   };
 };
 
@@ -433,13 +441,13 @@ export const importBentoFromJSON = (json: unknown): SavedBento => {
 
 export const loadBentoFromFile = async (file: File, signal?: AbortSignal): Promise<SavedBento> => {
   signal?.throwIfAborted();
-  const text = await file.text();
+  const bytes = await file.arrayBuffer();
   signal?.throwIfAborted();
   let json: unknown;
   try {
-    json = JSON.parse(text);
+    json = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
   } catch {
-    throw new Error('Invalid JSON file.');
+    throw new Error('Invalid UTF-8 JSON file.');
   }
   return importBentoFromJSON(json);
 };
