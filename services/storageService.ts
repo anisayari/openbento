@@ -34,14 +34,119 @@ const generateId = (): string => {
 
 // ============ BENTO STORAGE ============
 
-// Get all saved bentos
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+
+const assertFields = (obj: Record<string, unknown>, fields: string[], type: 'string' | 'boolean' | 'number') => {
+  for (const field of fields) {
+    const value = obj[field];
+    if (value !== undefined && (typeof value !== type || (type === 'number' && !Number.isFinite(value)))) {
+      throw new Error(`Invalid ${field}`);
+    }
+  }
+};
+
+const inRange = (value: unknown, min: number, max: number): value is number =>
+  typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max;
+
+// Both file imports and the raw editor must validate the entire document before changing anything.
+export const parseBentoJSON = (input: unknown): SiteData & { name?: string } => {
+  if (!isObject(input) || !isObject(input.profile) || !Array.isArray(input.blocks)) {
+    throw new Error('Expected a profile object and a blocks array.');
+  }
+  assertFields(input, ['name'], 'string');
+  if (input.gridVersion !== undefined && !inRange(input.gridVersion, 1, GRID_VERSION)) {
+    throw new Error('Unsupported grid version.');
+  }
+  const p = input.profile;
+  assertFields(p, ['name', 'bio', 'avatarUrl', 'primaryColor', 'backgroundColor', 'backgroundImage'], 'string');
+  assertFields(p, ['showBranding', 'showSocialInHeader', 'showFollowerCount'], 'boolean');
+  if (p.theme !== undefined && p.theme !== 'light' && p.theme !== 'dark') throw new Error('Invalid theme.');
+  if (p.backgroundBlur !== undefined && !inRange(p.backgroundBlur, 0, 20)) throw new Error('Invalid background blur.');
+  if (p.avatarStyle !== undefined) {
+    const style = p.avatarStyle;
+    if (!isObject(style) || !['square', 'circle', 'rounded'].includes(String(style.shape))) {
+      throw new Error('Invalid avatar style.');
+    }
+    assertFields(style, ['shape', 'borderColor'], 'string');
+    assertFields(style, ['shadow', 'border'], 'boolean');
+    assertFields(style, ['borderWidth'], 'number');
+  }
+  if (p.socialAccounts !== undefined) {
+    if (!Array.isArray(p.socialAccounts)) throw new Error('Invalid social accounts.');
+    for (const account of p.socialAccounts) {
+      if (!isObject(account) || typeof account.platform !== 'string' || typeof account.handle !== 'string') {
+        throw new Error('Invalid social account.');
+      }
+      assertFields(account, ['followerCount'], 'number');
+    }
+  }
+  if (p.analytics !== undefined) {
+    if (!isObject(p.analytics)) throw new Error('Invalid analytics settings.');
+    assertFields(p.analytics, ['enabled'], 'boolean');
+    assertFields(p.analytics, ['supabaseUrl', 'anonKey'], 'string');
+  }
+
+  const ids = new Set<string>();
+  const blocks = input.blocks.map((block, index) => {
+    if (!isObject(block) || !Object.values(BlockType).includes(block.type as BlockType) ||
+        !inRange(block.colSpan, 1, 9) || !inRange(block.rowSpan, 1, 50) ||
+        (block.gridColumn !== undefined && !inRange(block.gridColumn, 1, 9)) ||
+        (block.gridRow !== undefined && !inRange(block.gridRow, 1, 10000))) {
+      throw new Error(`Invalid type or layout for block ${index + 1}.`);
+    }
+    assertFields(block, ['id', 'title', 'content', 'subtext', 'imageUrl', 'color', 'customBackground',
+      'textColor', 'channelId', 'youtubeVideoId', 'channelTitle', 'youtubeMode', 'subscriberCount',
+      'socialPlatform', 'socialHandle'], 'string');
+    assertFields(block, ['rotation', 'zIndex'], 'number');
+    if (block.mediaPosition !== undefined) {
+      const pos = block.mediaPosition;
+      if (!isObject(pos) || !Number.isFinite(pos.x) || !Number.isFinite(pos.y)) throw new Error('Invalid media position.');
+    }
+    if (block.youtubeVideos !== undefined && (!Array.isArray(block.youtubeVideos) ||
+        block.youtubeVideos.some(video => !isObject(video) || typeof video.id !== 'string' ||
+          typeof video.title !== 'string' || typeof video.thumbnail !== 'string'))) {
+      throw new Error('Invalid YouTube videos.');
+    }
+    const id = typeof block.id === 'string' && block.id && !ids.has(block.id) ? block.id : generateId();
+    ids.add(id);
+    return { ...block, id } as BlockData;
+  });
+
+  const profile = p as unknown as UserProfile;
+  return {
+    name: input.name as string | undefined,
+    gridVersion: typeof input.gridVersion === 'number' ? input.gridVersion : GRID_VERSION,
+    profile: {
+      ...profile,
+      name: profile.name ?? 'My Bento',
+      bio: profile.bio ?? '',
+      avatarUrl: profile.avatarUrl || AVATAR_PLACEHOLDER,
+      theme: profile.theme ?? 'light',
+      primaryColor: profile.primaryColor ?? 'blue',
+      showBranding: profile.showBranding ?? true,
+      analytics: profile.analytics ?? { enabled: false, supabaseUrl: '' },
+      socialAccounts: profile.socialAccounts ?? [],
+    },
+    blocks,
+  };
+};
+
+// Do not turn unreadable storage into an empty collection during a write.
+const readBentos = (): SavedBento[] => {
+  const raw = localStorage.getItem(STORAGE_KEY);
+  if (raw === null) return [];
+  const items = JSON.parse(raw);
+  if (!Array.isArray(items) || items.some(item => !isObject(item) || typeof item.id !== 'string' ||
+      typeof item.name !== 'string' || !isObject(item.data) || !isObject(item.data.profile) ||
+      !Array.isArray(item.data.blocks))) throw new Error('Invalid saved bentos.');
+  return items;
+};
+
 export const getAllBentos = (): SavedBento[] => {
   try {
-    const stored = localStorage.getItem(STORAGE_KEY);
-    if (!stored) return [];
-    return JSON.parse(stored);
-  } catch (e) {
-    console.error('Failed to get bentos from localStorage:', e);
+    return readBentos();
+  } catch {
     return [];
   }
 };
@@ -53,9 +158,9 @@ export const getBento = (id: string): SavedBento | null => {
 };
 
 // Save a bento (create or update)
-export const saveBento = (bento: SavedBento): void => {
+export const saveBento = (bento: SavedBento): boolean => {
   try {
-    const bentos = getAllBentos();
+    const bentos = readBentos();
     const existingIndex = bentos.findIndex(b => b.id === bento.id);
 
     const updatedBento = {
@@ -70,47 +175,29 @@ export const saveBento = (bento: SavedBento): void => {
     }
 
     localStorage.setItem(STORAGE_KEY, JSON.stringify(bentos));
-  } catch (e) {
-    console.error('Failed to save bento to localStorage:', e);
+    return true;
+  } catch {
+    return false;
   }
 };
 
-// Create a new bento from JSON template
-export const createBentoFromJSON = async (templatePath: string = '/bentos/default.json'): Promise<SavedBento> => {
+const saveAndActivate = (bento: SavedBento): SavedBento => {
+  if (!saveBento(bento)) throw new Error('Could not save this bento. Check local storage access and available space.');
+  setActiveBentoId(bento.id);
+  return bento;
+};
+
+// Respect the Vite base path when hosted in a GitHub Pages subdirectory.
+export const createBentoFromJSON = async (templatePath = `${import.meta.env.BASE_URL}bentos/default.json`): Promise<SavedBento> => {
+  let template: unknown;
   try {
     const response = await fetch(templatePath);
     if (!response.ok) throw new Error('Failed to load template');
-
-    const template: BentoJSON = await response.json();
-    const now = Date.now();
-
-    const newBento: SavedBento = {
-      id: generateId(),
-      name: template.name || 'My Bento',
-      createdAt: now,
-      updatedAt: now,
-      data: {
-        gridVersion: template.gridVersion ?? GRID_VERSION,
-        profile: {
-          ...template.profile,
-          avatarUrl: template.profile.avatarUrl || AVATAR_PLACEHOLDER
-        },
-        blocks: template.blocks.map(b => ({
-          ...b,
-          id: generateId() // Generate new IDs to avoid conflicts
-        }))
-      }
-    };
-
-    saveBento(newBento);
-    setActiveBentoId(newBento.id);
-
-    return newBento;
-  } catch (e) {
-    console.error('Failed to create bento from JSON:', e);
-    // Fallback to default
+    template = await response.json();
+  } catch {
     return createBento('My Bento');
   }
+  return importBentoFromJSON(template);
 };
 
 // Create a new bento with default data
@@ -151,23 +238,21 @@ export const createBento = (name: string): SavedBento => {
     }
   };
 
-  saveBento(newBento);
-  setActiveBentoId(newBento.id);
-
-  return newBento;
+  return saveAndActivate(newBento);
 };
 
 // Delete a bento
-export const deleteBento = (id: string): void => {
+export const deleteBento = (id: string): boolean => {
   try {
-    const bentos = getAllBentos().filter(b => b.id !== id);
+    const bentos = readBentos().filter(b => b.id !== id);
     localStorage.setItem(STORAGE_KEY, JSON.stringify(bentos));
 
     if (getActiveBentoId() === id) {
       localStorage.removeItem(ACTIVE_BENTO_KEY);
     }
-  } catch (e) {
-    console.error('Failed to delete bento from localStorage:', e);
+    return true;
+  } catch {
+    return false;
   }
 };
 
@@ -227,7 +312,8 @@ export const getOrCreateActiveBento = (): SavedBento => {
   return createBento('My First Bento');
 };
 
-// Initialize app - call this on first load to load from template
+// React StrictMode can start initialization twice before the template arrives.
+let initialLoad: Promise<SavedBento> | undefined;
 export const initializeApp = async (): Promise<SavedBento> => {
   const activeId = getActiveBentoId();
 
@@ -243,31 +329,14 @@ export const initializeApp = async (): Promise<SavedBento> => {
   }
 
   // First time: load from default template
-  return createBentoFromJSON('/bentos/default.json');
+  initialLoad ??= createBentoFromJSON().finally(() => { initialLoad = undefined; });
+  return initialLoad;
 };
 
-// Update just the data of a bento (for auto-save)
-export const updateBentoData = (id: string, data: SiteData): void => {
+// Save name, profile and blocks together, including batched edits from the JSON editor.
+export const updateBentoData = (id: string, data: SiteData, name?: string): boolean => {
   const bento = getBento(id);
-  if (bento) {
-    saveBento({
-      ...bento,
-      data,
-      updatedAt: Date.now()
-    });
-  }
-};
-
-// Rename a bento
-export const renameBento = (id: string, newName: string): void => {
-  const bento = getBento(id);
-  if (bento) {
-    saveBento({
-      ...bento,
-      name: newName,
-      updatedAt: Date.now()
-    });
-  }
+  return !!bento && saveBento({ ...bento, name: name ?? bento.name, data });
 };
 
 // ============ EXPORT / IMPORT ============
@@ -301,57 +370,31 @@ export const downloadBentoJSON = (bento: SavedBento): void => {
 };
 
 // Import a bento from JSON
-export const importBentoFromJSON = (json: BentoJSON): SavedBento => {
+export const importBentoFromJSON = (json: unknown): SavedBento => {
+  const { name, profile, blocks, gridVersion } = parseBentoJSON(json);
   const now = Date.now();
-
-  const newBento: SavedBento = {
-    id: generateId(), // Always generate new ID to avoid conflicts
-    name: json.name || 'Imported Bento',
+  return saveAndActivate({
+    id: generateId(),
+    name: name || 'Imported Bento',
     createdAt: now,
     updatedAt: now,
     data: {
-      gridVersion: json.gridVersion ?? GRID_VERSION,
-      profile: {
-        name: json.profile?.name || 'My Bento',
-        bio: json.profile?.bio || '',
-        avatarUrl: json.profile?.avatarUrl || AVATAR_PLACEHOLDER,
-        theme: json.profile?.theme || 'light',
-        primaryColor: json.profile?.primaryColor || 'blue',
-        showBranding: json.profile?.showBranding ?? true,
-        analytics: json.profile?.analytics || { enabled: false, supabaseUrl: '' },
-        socialAccounts: json.profile?.socialAccounts || []
-      },
-      blocks: (json.blocks || []).map(b => ({
-        ...b,
-        id: generateId() // Generate new IDs
-      }))
-    }
-  };
-
-  saveBento(newBento);
-  setActiveBentoId(newBento.id);
-
-  return newBento;
+      gridVersion,
+      profile,
+      blocks: blocks.map(block => ({ ...block, id: generateId() })),
+    },
+  });
 };
 
-// Load bento from file input
-export const loadBentoFromFile = (file: File): Promise<SavedBento> => {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-
-    reader.onload = (e) => {
-      try {
-        const json = JSON.parse(e.target?.result as string) as BentoJSON;
-        const bento = importBentoFromJSON(json);
-        resolve(bento);
-      } catch (err) {
-        reject(new Error('Invalid JSON file'));
-      }
-    };
-
-    reader.onerror = () => reject(new Error('Failed to read file'));
-    reader.readAsText(file);
-  });
+export const loadBentoFromFile = async (file: File): Promise<SavedBento> => {
+  const text = await file.text();
+  let json: unknown;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new Error('Invalid JSON file.');
+  }
+  return importBentoFromJSON(json);
 };
 
 // ============ ASSETS STORAGE ============

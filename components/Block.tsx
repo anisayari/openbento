@@ -392,7 +392,7 @@ const Block: React.FC<BlockProps> = ({
             layoutId={block.id}
             layout
             draggable={!isResizing}
-            onDragStart={(e) => {
+            onDragStartCapture={(e) => {
               if (isResizing) {
                 e.preventDefault();
                 return;
@@ -408,7 +408,7 @@ const Block: React.FC<BlockProps> = ({
               e.preventDefault();
               onDragOver?.(e);
             }}
-            onDragEnd={onDragEnd}
+            onDragEndCapture={onDragEnd}
             onDrop={(e) => {
               e.preventDefault();
               onDrop(block.id, e);
@@ -463,7 +463,7 @@ const Block: React.FC<BlockProps> = ({
         target="_blank"
         rel="noopener noreferrer"
         draggable={!isResizing}
-        onDragStart={(e) => {
+        onDragStartCapture={(e) => {
           if (isResizing) {
             e.preventDefault();
             return;
@@ -479,7 +479,7 @@ const Block: React.FC<BlockProps> = ({
           e.preventDefault();
           onDragOver?.(e);
         }}
-        onDragEnd={onDragEnd}
+        onDragEndCapture={onDragEnd}
         onDrop={(e) => {
           e.preventDefault();
           onDrop(block.id, e);
@@ -661,7 +661,7 @@ const Block: React.FC<BlockProps> = ({
         layoutId={block.id}
         layout
         draggable={!isResizing}
-        onDragStart={(e) => {
+        onDragStartCapture={(e) => {
           if (isResizing) {
             e.preventDefault();
             return;
@@ -677,7 +677,7 @@ const Block: React.FC<BlockProps> = ({
           e.preventDefault();
           onDragOver?.(e);
         }}
-        onDragEnd={onDragEnd}
+        onDragEndCapture={onDragEnd}
         onDrop={(e) => {
           e.preventDefault();
           onDrop(block.id, e);
@@ -745,7 +745,7 @@ const Block: React.FC<BlockProps> = ({
       layoutId={block.id}
       layout
       draggable={!isResizing}
-      onDragStart={(e) => {
+      onDragStartCapture={(e) => {
         if (isResizing) {
           e.preventDefault();
           return;
@@ -761,7 +761,7 @@ const Block: React.FC<BlockProps> = ({
         e.preventDefault();
         onDragOver?.(e);
       }}
-      onDragEnd={onDragEnd}
+      onDragEndCapture={onDragEnd}
       onDrop={(e) => {
         e.preventDefault();
         onDrop(block.id, e);

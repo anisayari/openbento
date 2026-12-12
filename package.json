@@ -7,7 +7,9 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "analytics:supabase:init": "node scripts/supabase-analytics-init.mjs"
+    "analytics:supabase:init": "node scripts/supabase-analytics-init.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "esbuild tests/openbento.test.ts --bundle --platform=node --packages=external --format=esm --outfile=node_modules/.cache/openbento.test.mjs --define:import.meta.env.BASE_URL=\\\"/openbento/\\\" && node node_modules/.cache/openbento.test.mjs"
   },
   "dependencies": {
     "file-saver": "^2.0.5",
@@ -20,7 +22,10 @@
   },
   "devDependencies": {
     "@types/node": "^22.14.0",
+    "@types/react": "^19.2.17",
+    "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^5.0.0",
+    "esbuild": "^0.25.12",
     "typescript": "~5.8.2",
     "vite": "^6.2.0"
   }

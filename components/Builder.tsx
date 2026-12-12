@@ -3,14 +3,16 @@ import { SiteData, UserProfile, BlockData, BlockType, SavedBento, AvatarStyle } 
 import Block from './Block';
 import EditorSidebar from './EditorSidebar';
 import ProfileDropdown from './ProfileDropdown';
-import SettingsModal from './SettingsModal';
 import ImageCropModal from './ImageCropModal';
 import AvatarStyleModal from './AvatarStyleModal';
-import { exportSite, type ExportDeploymentTarget } from '../services/exportService';
-import { initializeApp, updateBentoData, setActiveBentoId, getBento, downloadBentoJSON, loadBentoFromFile, renameBento, GRID_VERSION } from '../services/storageService';
+import { projectRefFromUrl } from '../services/analytics';
+import type { ExportDeploymentTarget } from '../services/exportService';
+import { initializeApp, updateBentoData, setActiveBentoId, downloadBentoJSON, loadBentoFromFile, GRID_VERSION } from '../services/storageService';
 import { getSocialPlatformOption, buildSocialUrl, formatFollowerCount } from '../socialPlatforms';
 import { Download, Layout, Share2, X, Check, Plus, Eye, Smartphone, Monitor, Home, Globe, BarChart3, RefreshCw, AlertTriangle, Settings, Upload, FileDown, Camera, Pencil, Palette } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
+
+const SettingsModal = React.lazy(() => import('./SettingsModal'));
 
 interface BuilderProps {
   onBack?: () => void;
@@ -349,13 +351,7 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
   const [exportError, setExportError] = useState<string | null>(null);
 
   const [analyticsDays, setAnalyticsDays] = useState<number>(30);
-  const [analyticsAdminToken, setAnalyticsAdminToken] = useState<string>(() => {
-    try {
-      return sessionStorage.getItem('openbento_analytics_admin_token') || '';
-    } catch {
-      return '';
-    }
-  });
+  const [analyticsAdminToken, setAnalyticsAdminToken] = useState('');
   const [analyticsData, setAnalyticsData] = useState<any>(null);
   const [analyticsError, setAnalyticsError] = useState<string | null>(null);
   const [isLoadingAnalytics, setIsLoadingAnalytics] = useState(false);
@@ -374,7 +370,8 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
   const [dragOverSlotIndex, setDragOverSlotIndex] = useState<number | null>(null);
   const [resizingBlockId, setResizingBlockId] = useState<string | null>(null);
   const [extraRows, setExtraRows] = useState(0); // Extra rows added by user
-  const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const [saveStatus, setSaveStatus] = useState<'idle' | 'saved' | 'error'>('idle');
+  const lastSaved = useRef<SavedBento | null>(null);
 
   const gridRef = useRef<HTMLElement | null>(null);
   // Track drag geometry so placement is based on block bounds, not cursor cell.
@@ -395,103 +392,56 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
   const nameInputRef = useRef<HTMLInputElement>(null);
   const bioInputRef = useRef<HTMLTextAreaElement>(null);
 
-  // Load bento on mount and migrate old grid format if needed
-  useEffect(() => {
-    const loadBento = async () => {
-      try {
-        const bento = await initializeApp();
-        const dataGridVersion = bento.data.gridVersion ?? GRID_VERSION;
-        // Migrate blocks from old 3-col grid to new 9-col grid (legacy only)
-        const migratedBlocks = dataGridVersion < GRID_VERSION
-          ? migrateBlocksToNewGrid(bento.data.blocks)
-          : bento.data.blocks;
-        const normalizedBlocks = ensureBlocksHavePositions(migratedBlocks);
-        const nextGridVersion = GRID_VERSION;
-        setActiveBento({ ...bento, data: { ...bento.data, blocks: normalizedBlocks, gridVersion: nextGridVersion } });
-        setProfile(bento.data.profile);
-        setGridVersion(nextGridVersion);
-        setBlocks(normalizedBlocks);
-        // Save migrated/normalized blocks if they changed
-        if (normalizedBlocks !== bento.data.blocks || nextGridVersion !== bento.data.gridVersion) {
-          updateBentoData(bento.id, { profile: bento.data.profile, blocks: normalizedBlocks, gridVersion: nextGridVersion });
-        }
-      } catch (e) {
-        console.error('Failed to load bento:', e);
-      } finally {
-        setIsLoading(false);
-      }
-    };
-    loadBento();
+  const handleBentoChange = useCallback((bento: SavedBento) => {
+    const { gridVersion: version = GRID_VERSION, blocks } = bento.data;
+    const migrated = version < GRID_VERSION ? migrateBlocksToNewGrid(blocks) : blocks;
+    lastSaved.current = bento;
+    setActiveBentoId(bento.id);
+    setActiveBento(bento);
+    setProfile(bento.data.profile);
+    setBlocks(ensureBlocksHavePositions(migrated));
+    setGridVersion(GRID_VERSION);
+    setEditingBlockId(null);
+    setSaveStatus('idle');
   }, []);
 
-  // Auto-save function - immediate save with status indicator
-  const autoSave = useCallback((newProfile: UserProfile, newBlocks: BlockData[]) => {
-    if (!activeBento) return;
+  useEffect(() => {
+    let cancelled = false;
+    initializeApp()
+      .then(bento => { if (!cancelled) handleBentoChange(bento); })
+      .catch(() => { if (!cancelled) setSaveStatus('error'); })
+      .finally(() => { if (!cancelled) setIsLoading(false); });
+    return () => { cancelled = true; };
+  }, [handleBentoChange]);
 
-    setSaveStatus('saving');
+  // React may batch profile, name and grid changes. Persist one consistent snapshot
+  // after rendering instead of writing stale data inside individual state updaters.
+  useEffect(() => {
+    if (!activeBento || !profile) return;
+    const saved = lastSaved.current;
+    if (saved?.id === activeBento.id && saved.name === activeBento.name &&
+        saved.data.profile === profile && saved.data.blocks === blocks && saved.data.gridVersion === gridVersion) return;
+    const data = { profile, blocks, gridVersion };
+    if (!updateBentoData(activeBento.id, data, activeBento.name)) {
+      setSaveStatus('error');
+      return;
+    }
+    lastSaved.current = { ...activeBento, data };
+    setSaveStatus('saved');
+    const timer = window.setTimeout(() => setSaveStatus('idle'), 1500);
+    return () => window.clearTimeout(timer);
+  }, [activeBento, profile, blocks, gridVersion]);
 
-    // Save immediately
-    updateBentoData(activeBento.id, {
-      profile: newProfile,
-      blocks: newBlocks,
-      gridVersion
-    });
-
-    // Show "saved" status briefly
-    setTimeout(() => {
-      setSaveStatus('saved');
-      setTimeout(() => setSaveStatus('idle'), 1500);
-    }, 300);
-  }, [activeBento, gridVersion]);
-
-  // Handle profile changes with auto-save
   const handleSetProfile = useCallback((newProfile: UserProfile | ((prev: UserProfile) => UserProfile)) => {
-    setProfile(prev => {
-      const updated = typeof newProfile === 'function' ? newProfile(prev!) : newProfile;
-      autoSave(updated, blocks);
-      return updated;
-    });
-  }, [blocks, autoSave]);
+    setProfile(prev => typeof newProfile === 'function' ? newProfile(prev!) : newProfile);
+  }, []);
 
-  // Handle blocks changes with auto-save - always resolve overlaps
   const handleSetBlocks = useCallback((newBlocks: BlockData[] | ((prev: BlockData[]) => BlockData[])) => {
     setBlocks(prev => {
       const updated = typeof newBlocks === 'function' ? newBlocks(prev) : newBlocks;
-      const normalized = ensureBlocksHavePositions(updated);
-      // Always resolve any overlaps to prevent blocks from stacking
-      const resolved = resolveOverlaps(normalized);
-      if (profile) autoSave(profile, resolved);
-      return resolved;
+      return resolveOverlaps(ensureBlocksHavePositions(updated));
     });
-  }, [profile, autoSave]);
-
-  // Note: Block positioning is handled when blocks are created (addBlock function)
-  // No automatic repositioning to avoid conflicts with user-placed blocks
-
-  // Handle bento change from dropdown
-  const handleBentoChange = useCallback((bento: SavedBento) => {
-    // Save current before switching
-    if (activeBento && profile) {
-      updateBentoData(activeBento.id, { profile, blocks, gridVersion });
-    }
-
-    const dataGridVersion = bento.data.gridVersion ?? GRID_VERSION;
-    const migratedBlocks = dataGridVersion < GRID_VERSION
-      ? migrateBlocksToNewGrid(bento.data.blocks)
-      : bento.data.blocks;
-    const normalizedBlocks = ensureBlocksHavePositions(migratedBlocks);
-    const nextGridVersion = GRID_VERSION;
-    setGridVersion(nextGridVersion);
-    setActiveBentoId(bento.id);
-    setActiveBento({ ...bento, data: { ...bento.data, blocks: normalizedBlocks, gridVersion: nextGridVersion } });
-    setProfile(bento.data.profile);
-    setBlocks(normalizedBlocks);
-    setEditingBlockId(null);
-
-    if (normalizedBlocks !== bento.data.blocks || nextGridVersion !== bento.data.gridVersion) {
-      updateBentoData(bento.id, { profile: bento.data.profile, blocks: normalizedBlocks, gridVersion: nextGridVersion });
-    }
-  }, [activeBento, profile, blocks, gridVersion]);
+  }, []);
 
   const addBlock = (type: BlockType) => {
     // Check for pending position from grid cell click
@@ -584,22 +534,9 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
     if (!file) return;
 
     try {
-      const bento = await loadBentoFromFile(file);
-      const dataGridVersion = bento.data.gridVersion ?? GRID_VERSION;
-      const migratedBlocks = dataGridVersion < GRID_VERSION
-        ? migrateBlocksToNewGrid(bento.data.blocks)
-        : bento.data.blocks;
-      const normalizedBlocks = ensureBlocksHavePositions(migratedBlocks);
-      const nextGridVersion = GRID_VERSION;
-      setGridVersion(nextGridVersion);
-      setActiveBento({ ...bento, data: { ...bento.data, blocks: normalizedBlocks, gridVersion: nextGridVersion } });
-      setProfile(bento.data.profile);
-      setBlocks(normalizedBlocks);
-      setEditingBlockId(null);
-      updateBentoData(bento.id, { profile: bento.data.profile, blocks: normalizedBlocks, gridVersion: nextGridVersion });
+      handleBentoChange(await loadBentoFromFile(file));
     } catch (err) {
-      console.error('Failed to import bento:', err);
-      alert('Failed to import bento. Please check the JSON file.');
+      alert(err instanceof Error ? err.message : 'Failed to import bento.');
     }
 
     // Reset file input
@@ -718,6 +655,7 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
     setExportError(null);
 
     try {
+      const { exportSite } = await import('../services/exportService');
       await exportSite(
         { profile, blocks },
         { siteId: activeBento?.id, deploymentTarget: deployTarget },
@@ -736,7 +674,7 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
     if (!profile) return;
 
     const supabaseUrl = profile.analytics?.supabaseUrl?.trim().replace(/\/+$/, '') || '';
-    if (!supabaseUrl) {
+    if (!projectRefFromUrl(supabaseUrl)) {
       setAnalyticsError('Set your Supabase URL in Analytics settings.');
       return;
     }
@@ -776,16 +714,7 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
     }
   }, [profile, activeBento?.id, analyticsAdminToken, analyticsDays]);
 
-  const inferProjectRefFromSupabaseUrl = useCallback((value: string) => {
-    try {
-      const url = new URL(value);
-      const host = url.hostname.toLowerCase();
-      if (!host.endsWith('.supabase.co')) return '';
-      return host.split('.')[0] || '';
-    } catch {
-      return '';
-    }
-  }, []);
+  const inferProjectRefFromSupabaseUrl = useCallback((value: string) => projectRefFromUrl(value) ?? '', []);
 
   useEffect(() => {
     if (!showAnalyticsModal) return;
@@ -873,9 +802,9 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
 
       const endpoint = new URL('/__openbento/supabase/status', window.location.origin);
       endpoint.searchParams.set('projectRef', projectRef);
-      if (analyticsAdminToken.trim()) endpoint.searchParams.set('adminToken', analyticsAdminToken.trim());
-
-      const res = await fetch(endpoint.toString());
+      const res = await fetch(endpoint.toString(), {
+        headers: { 'x-openbento-admin-token': analyticsAdminToken.trim() },
+      });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json?.ok) {
         const message = typeof json?.error === 'string' ? json.error : 'Status check failed.';
@@ -892,11 +821,11 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
 
   useEffect(() => {
     try {
-      sessionStorage.setItem('openbento_analytics_admin_token', analyticsAdminToken);
+      sessionStorage.removeItem('openbento_analytics_admin_token');
     } catch {
       // ignore
     }
-  }, [analyticsAdminToken]);
+  }, []);
 
   const closeSidebar = () => {
       setEditingBlockId(null);
@@ -1173,6 +1102,14 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
   const editingBlock = blocks.find(b => b.id === editingBlockId) || null;
 
   // Loading state
+  if (!isLoading && !profile) {
+    return (
+      <div role="alert" className="min-h-screen flex flex-col items-center justify-center gap-4 p-6 text-center">
+        <p>Could not load your bentos. Check browser storage access and available space. Your stored data was left intact.</p>
+        <button className="underline" onClick={() => window.location.reload()}>Retry</button>
+      </div>
+    );
+  }
   if (isLoading || !profile) {
     return (
       <div className="min-h-screen bg-[#F7F7F7] flex items-center justify-center">
@@ -1280,9 +1217,9 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
 	                   </button>
 	                 )}
 
-	                 {(import.meta.env.DEV || profile?.analytics?.enabled) && (
+	                 {import.meta.env.DEV && (
 	                   <a
-                     href="/analytics"
+                     href={`${import.meta.env.BASE_URL}analytics`}
 	                     className="bg-white px-3.5 py-2 rounded-lg shadow-sm border border-gray-200 text-xs font-semibold text-gray-700 hover:bg-gray-50 transition-colors flex items-center gap-2"
 	                     title="View analytics dashboard"
 	                   >
@@ -1769,15 +1706,11 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
             exit={{ opacity: 0, y: 10, scale: 0.9 }}
             className="fixed bottom-6 right-6 z-50 flex items-center gap-2 px-4 py-2.5 bg-white rounded-full shadow-lg border border-gray-100"
           >
-            {saveStatus === 'saving' ? (
-              <>
-                <motion.div
-                  animate={{ rotate: 360 }}
-                  transition={{ duration: 1, repeat: Infinity, ease: 'linear' }}
-                  className="w-4 h-4 border-2 border-violet-500 border-t-transparent rounded-full"
-                />
-                <span className="text-sm font-medium text-gray-600">Saving...</span>
-              </>
+            {saveStatus === 'error' ? (
+              <div role="alert" className="flex items-center gap-2 text-sm text-red-700">
+                <AlertTriangle size={16} /> Not saved. Check browser storage.
+                <button className="underline" onClick={handleExportJSON}>Download JSON</button>
+              </div>
             ) : (
               <>
                 <motion.div
@@ -1806,21 +1739,22 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
       />
 
       {/* 3. SETTINGS MODAL */}
-      <SettingsModal
-        isOpen={showSettingsModal}
-        onClose={() => setShowSettingsModal(false)}
-        profile={profile}
-        setProfile={handleSetProfile}
-        bentoName={activeBento?.name}
-        onBentoNameChange={(name) => {
-          if (activeBento) {
-            setActiveBento({ ...activeBento, name });
-            renameBento(activeBento.id, name);
-          }
-        }}
-        blocks={blocks}
-        onBlocksChange={handleSetBlocks}
-      />
+      {showSettingsModal && (
+        <React.Suspense fallback={<div role="status">Loading settings...</div>}>
+          <SettingsModal
+            isOpen
+            onClose={() => setShowSettingsModal(false)}
+            profile={profile}
+            setProfile={handleSetProfile}
+            bentoName={activeBento?.name}
+            onBentoNameChange={(name) => {
+              if (activeBento) setActiveBento({ ...activeBento, name });
+            }}
+            blocks={blocks}
+            onBlocksChange={handleSetBlocks}
+          />
+        </React.Suspense>
+      )}
 
       {/* 4. AVATAR CROP MODAL */}
       <ImageCropModal

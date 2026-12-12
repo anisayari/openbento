@@ -4,8 +4,10 @@ import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { defineConfig, loadEnv, type Plugin } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
+import { projectRefFromUrl as parseProjectRefFromSupabaseUrl, isPublicKey } from './services/analytics';
+import { analyticsQuery, parseAnalyticsRows } from './services/analyticsQuery';
 
 const execFileAsync = promisify(execFile);
 
@@ -17,8 +19,12 @@ const json = (res: ServerResponse, status: number, body: unknown) => {
 
 const readJsonBody = async (req: IncomingMessage) => {
   const chunks: Buffer[] = [];
+  let length = 0;
   for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    length += bytes.length;
+    if (length > 64 * 1024) throw new Error('Request body too large');
+    chunks.push(bytes);
   }
   const raw = Buffer.concat(chunks).toString('utf8').trim();
   if (!raw) return null;
@@ -48,18 +54,6 @@ const parseMaybeJson = (text: string) => {
     } catch {
       return null;
     }
-  }
-};
-
-const parseProjectRefFromSupabaseUrl = (supabaseUrl: string): string | null => {
-  try {
-    const url = new URL(supabaseUrl);
-    const host = url.hostname.toLowerCase();
-    if (!host.endsWith('.supabase.co')) return null;
-    const ref = host.split('.')[0];
-    return ref || null;
-  } catch {
-    return null;
   }
 };
 
@@ -121,107 +115,68 @@ const simpleSupabaseSetupPlugin = (): Plugin => {
         try {
           if (!req.url) return next();
 
-          // Get saved config
+          if (!req.url.startsWith('/__openbento/')) return next();
+          const host = req.headers.host ?? '';
+          const origin = req.headers.origin;
+          if (!/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(host) ||
+              (origin && origin !== `http://${host}` && origin !== `https://${host}`) ||
+              (req.method === 'POST' && req.headers['content-type']?.split(';')[0] !== 'application/json')) {
+            json(res, 403, { ok: false, error: 'Use the local OpenBento development server.' });
+            return;
+          }
+          res.setHeader('Cache-Control', 'no-store');
+
           if (req.method === 'GET' && req.url === '/__openbento/config') {
             try {
-              const data = fs.readFileSync(configPath, 'utf8');
-              json(res, 200, { ok: true, config: JSON.parse(data) });
+              const { projectUrl, anonKey } = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+              const config = parseProjectRefFromSupabaseUrl(projectUrl) && isPublicKey(anonKey)
+                ? { projectUrl, anonKey } : null;
+              json(res, 200, { ok: true, config });
             } catch {
               json(res, 200, { ok: true, config: null });
             }
             return;
           }
 
-          // Save config
           if (req.method === 'POST' && req.url === '/__openbento/config') {
             const body = await readJsonBody(req);
-            fs.writeFileSync(configPath, JSON.stringify(body, null, 2));
-            json(res, 200, { ok: true });
+            const projectRef = parseProjectRefFromSupabaseUrl(body?.projectUrl);
+            if (!projectRef || !isPublicKey(body?.anonKey)) {
+              json(res, 400, { ok: false, error: 'Enter the project URL and a public Supabase key.' });
+              return;
+            }
+            const config = { projectUrl: `https://${projectRef}.supabase.co`, anonKey: body.anonKey };
+            fs.writeFileSync(configPath, JSON.stringify(config, null, 2), { mode: 0o600 });
+            json(res, 200, { ok: true, config });
             return;
           }
 
-          // Fetch analytics data (dev only)
           if (req.method === 'POST' && req.url === '/__openbento/analytics/fetch') {
-            const body = (await readJsonBody(req)) as any;
-            const projectUrl = body?.projectUrl?.trim();
-            const dbPassword = body?.dbPassword?.trim();
-            const siteId = body?.siteId?.trim();
-
-            // SECURITY: Validate days as strict integer within bounds
-            const daysRaw = parseInt(body?.days, 10);
-            const days = Number.isInteger(daysRaw) && daysRaw >= 1 && daysRaw <= 365 ? daysRaw : 30;
-
-            // SECURITY: Validate siteId format (alphanumeric, hyphens, underscores only)
-            const siteIdValid = siteId && /^[a-zA-Z0-9_-]+$/.test(siteId);
-
-            if (!projectUrl || !dbPassword) {
-              json(res, 400, { ok: false, error: 'Missing projectUrl or dbPassword' });
+            const body = await readJsonBody(req);
+            const projectRef = parseProjectRefFromSupabaseUrl(body?.projectUrl);
+            const dbPassword = body?.dbPassword;
+            const query = analyticsQuery(body?.siteId, body?.days);
+            if (!projectRef || typeof dbPassword !== 'string' || !dbPassword || !query) {
+              json(res, 400, { ok: false, error: 'Invalid project, password, site ID or period (1–365 days).' });
               return;
             }
-
-            const projectRef = parseProjectRefFromSupabaseUrl(projectUrl);
-            if (!projectRef) {
-              json(res, 400, { ok: false, error: 'Invalid Supabase URL' });
-              return;
-            }
-
-            const dbHost = `db.${projectRef}.supabase.co`;
 
             try {
-              // Fetch all analytics data - using validated parameters only
-              const query = siteIdValid
-                ? `SELECT * FROM public.openbento_analytics_events WHERE site_id = '${siteId.replace(/'/g, "''")}' AND created_at > NOW() - INTERVAL '${days} days' ORDER BY created_at DESC LIMIT 10000`
-                : `SELECT * FROM public.openbento_analytics_events WHERE created_at > NOW() - INTERVAL '${days} days' ORDER BY created_at DESC LIMIT 10000`;
-
               const { stdout } = await execFileAsync('psql', [
-                '-h', dbHost,
-                '-p', '5432',
-                '-U', 'postgres',
-                '-d', 'postgres',
-                '-t', '-A', '-F', '|',
-                '-c', query
+                '-X', '-w', '-v', 'ON_ERROR_STOP=1', '-t', '-A',
+                '-h', `db.${projectRef}.supabase.co`, '-p', '5432', '-U', 'postgres', '-d', 'postgres',
+                '-c', query,
               ], {
-                env: { ...process.env, PGPASSWORD: dbPassword },
-                timeout: 30000
+                env: { ...process.env, PGPASSWORD: dbPassword, PGSSLMODE: 'require' },
+                timeout: 30000,
+                maxBuffer: 32 * 1024 * 1024,
               });
-
-              // Parse the pipe-delimited output
-              const lines = stdout.trim().split('\n').filter(l => l.trim());
-              const events = lines.map(line => {
-                const parts = line.split('|');
-                return {
-                  id: parts[0],
-                  created_at: parts[1],
-                  site_id: parts[2],
-                  event_type: parts[3],
-                  block_id: parts[4] || null,
-                  destination_url: parts[5] || null,
-                  page_url: parts[6] || null,
-                  referrer: parts[7] || null,
-                  utm_source: parts[8] || null,
-                  utm_medium: parts[9] || null,
-                  utm_campaign: parts[10] || null,
-                  utm_term: parts[11] || null,
-                  utm_content: parts[12] || null,
-                  user_agent: parts[13] || null,
-                  language: parts[14] || null,
-                  screen_w: parts[15] ? parseInt(parts[15]) : null,
-                  screen_h: parts[16] ? parseInt(parts[16]) : null,
-                  visitor_id: parts[17] || null,
-                  session_id: parts[18] || null,
-                  viewport_w: parts[19] ? parseInt(parts[19]) : null,
-                  viewport_h: parts[20] ? parseInt(parts[20]) : null,
-                  timezone: parts[21] || null,
-                  duration_seconds: parts[22] ? parseInt(parts[22]) : null,
-                  scroll_depth: parts[23] ? parseInt(parts[23]) : null,
-                  engaged: parts[24] === 't',
-                  block_title: parts[25] || null
-                };
-              });
-
-              json(res, 200, { ok: true, events, count: events.length });
+              json(res, 200, { ok: true, ...parseAnalyticsRows(stdout) });
             } catch (e: any) {
-              json(res, 500, { ok: false, error: 'Failed to fetch analytics: ' + (e.message || 'Unknown error') });
+              const error = e.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+                ? 'Too much data. Choose a shorter period.'
+                : 'Failed to fetch analytics. Check psql, credentials and database setup.';
+              json(res, 500, { ok: false, error });
             }
             return;
           }
@@ -230,11 +185,11 @@ const simpleSupabaseSetupPlugin = (): Plugin => {
           if (req.method === 'POST' && req.url === '/__openbento/supabase/simple-setup') {
             const body = (await readJsonBody(req)) as any;
             const projectUrl = body?.projectUrl?.trim();
-            const dbPassword = body?.dbPassword?.trim();
+            const dbPassword = body?.dbPassword;
             const anonKey = body?.anonKey?.trim();
 
-            if (!projectUrl || !dbPassword) {
-              json(res, 400, { ok: false, error: 'Missing projectUrl or dbPassword' });
+            if (!projectUrl || typeof dbPassword !== 'string' || !dbPassword || !isPublicKey(anonKey)) {
+              json(res, 400, { ok: false, error: 'Enter the project URL, password and a public Supabase key.' });
               return;
             }
 
@@ -248,40 +203,17 @@ const simpleSupabaseSetupPlugin = (): Plugin => {
             const dbHost = `db.${projectRef}.supabase.co`;
             const logs: string[] = [];
 
-            // Run SQL migration via psql
+            // Reuse the CLI schema, then add only the insert policy required by the direct REST exporter.
+            const migration = (file: string) => fs.readFileSync(path.join(server.config.root, 'supabase/migrations', file), 'utf8');
             const migrationSql = `
-              create extension if not exists "pgcrypto";
-
-              create table if not exists public.openbento_analytics_events (
-                id uuid primary key default gen_random_uuid(),
-                created_at timestamptz not null default now(),
-                site_id text not null,
-                event_type text not null check (event_type in ('page_view', 'click')),
-                block_id text,
-                destination_url text,
-                page_url text,
-                referrer text,
-                utm_source text,
-                utm_medium text,
-                utm_campaign text,
-                utm_term text,
-                utm_content text,
-                user_agent text,
-                language text,
-                screen_w integer,
-                screen_h integer
-              );
-
-              create index if not exists openbento_analytics_events_site_time_idx
-                on public.openbento_analytics_events (site_id, created_at desc);
-
-              alter table public.openbento_analytics_events enable row level security;
+              ${migration('20251230170000_openbento_analytics.sql')}
+              ${migration('20261212000000_openbento_session_events.sql')}
 
               DO $$ BEGIN
                 IF NOT EXISTS (
-                  SELECT 1 FROM pg_policies WHERE tablename = 'openbento_analytics_events' AND policyname = 'Allow public inserts'
+                  SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'openbento_analytics_events' AND policyname = 'Allow public inserts'
                 ) THEN
-                  CREATE POLICY "Allow public inserts" ON public.openbento_analytics_events FOR INSERT WITH CHECK (true);
+                  CREATE POLICY "Allow public inserts" ON public.openbento_analytics_events FOR INSERT TO anon WITH CHECK (true);
                 END IF;
               END $$;
 
@@ -291,14 +223,15 @@ const simpleSupabaseSetupPlugin = (): Plugin => {
 
             try {
               logs.push('Connecting to database...');
-              const { stdout, stderr } = await execFileAsync('psql', [
+              const { stdout } = await execFileAsync('psql', [
+                '-X', '-w', '-v', 'ON_ERROR_STOP=1',
                 '-h', dbHost,
                 '-p', '5432',
                 '-U', 'postgres',
                 '-d', 'postgres',
                 '-c', migrationSql
               ], {
-                env: { ...process.env, PGPASSWORD: dbPassword },
+                env: { ...process.env, PGPASSWORD: dbPassword, PGSSLMODE: 'require' },
                 timeout: 30000
               });
               logs.push('Migration applied successfully!');
@@ -306,9 +239,8 @@ const simpleSupabaseSetupPlugin = (): Plugin => {
             } catch (e: any) {
               json(res, 500, {
                 ok: false,
-                error: 'Failed to run migration: ' + (e.message || 'Unknown error'),
+                error: 'Failed to apply analytics schema. Check psql and Supabase credentials.',
                 logs,
-                stderr: e.stderr
               });
               return;
             }
@@ -320,7 +252,7 @@ const simpleSupabaseSetupPlugin = (): Plugin => {
               anonKey: anonKey || null,
               setupAt: new Date().toISOString()
             };
-            fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
+            fs.writeFileSync(configPath, JSON.stringify(config, null, 2), { mode: 0o600 });
             logs.push('Config saved to .supabase-config.json');
 
             json(res, 200, {
@@ -477,7 +409,7 @@ const openbentoSupabaseDevPlugin = (): Plugin => {
               const parsed = parseMaybeJson(stdout);
               projectRef = extractProjectRef(parsed);
               if (!projectRef) {
-                json(res, 500, { ok: false, error: 'Project created, but could not read project ref from CLI output.', logs, raw: stdout });
+                json(res, 500, { ok: false, error: 'Project created, but could not read project ref from CLI output.', logs });
                 return;
               }
 
@@ -514,7 +446,7 @@ const openbentoSupabaseDevPlugin = (): Plugin => {
                   ? parseProjectRefFromSupabaseUrl(body.supabaseUrl.trim())
                   : null);
 
-              if (!projectRef) {
+              if (!projectRef || !/^[a-z0-9-]+$/.test(projectRef)) {
                 json(res, 400, {
                   ok: false,
                   error: 'Missing project ref. Provide a Supabase URL (https://<ref>.supabase.co) or a project ref.',
@@ -548,7 +480,6 @@ const openbentoSupabaseDevPlugin = (): Plugin => {
             await runSupabase([
               'secrets',
               'set',
-              `SUPABASE_SERVICE_ROLE_KEY=${serviceRoleKey}`,
               `OPENBENTO_ANALYTICS_ADMIN_TOKEN=${adminToken}`,
             ]);
 
@@ -595,8 +526,9 @@ const openbentoSupabaseDevPlugin = (): Plugin => {
                 ? parseProjectRefFromSupabaseUrl(u.searchParams.get('supabaseUrl')!.trim())
                 : null);
 
-            const adminToken = u.searchParams.get('adminToken')?.trim();
-            if (!projectRef) {
+            const token = req.headers['x-openbento-admin-token'];
+            const adminToken = typeof token === 'string' ? token.trim() : undefined;
+            if (!projectRef || !/^[a-z0-9-]+$/.test(projectRef)) {
               json(res, 400, { ok: false, error: 'Missing projectRef or supabaseUrl' });
               return;
             }
@@ -622,29 +554,25 @@ const openbentoSupabaseDevPlugin = (): Plugin => {
           }
 
           return next();
-        } catch (e) {
-          json(res, 500, { ok: false, error: e instanceof Error ? e.message : 'Internal error' });
-          return;
+        } catch {
+          // Child process errors can contain full command arguments, including credentials.
+          json(res, 500, { ok: false, error: 'Supabase operation failed. Check CLI login and project settings.' });
         }
       });
     },
   };
 };
 
-export default defineConfig(({ mode }) => {
-    const env = loadEnv(mode, '.', '');
+export default defineConfig(() => {
     return {
       // Base URL pour GitHub Pages (utilise le nom du repo)
       base: process.env.GITHUB_ACTIONS ? '/openbento/' : '/',
       server: {
         port: 3000,
-        host: '0.0.0.0',
+        host: '127.0.0.1',
+        fs: { deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '**/.supabase-config.json'] },
       },
       plugins: [react(), simpleSupabaseSetupPlugin(), openbentoSupabaseDevPlugin()],
-      define: {
-        'process.env.API_KEY': JSON.stringify(env.GEMINI_API_KEY),
-        'process.env.GEMINI_API_KEY': JSON.stringify(env.GEMINI_API_KEY)
-      },
       resolve: {
         alias: {
           '@': path.resolve(__dirname, '.'),

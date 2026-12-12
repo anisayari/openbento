@@ -1,29 +1,81 @@
 import JSZip from 'jszip';
 import saveAs from 'file-saver';
 import { SiteData, BlockData, BlockType, SocialPlatform } from '../types';
-import { GITHUB_WORKFLOW_YAML, BASE_COLORS } from '../constants';
+import { isPublicKey, projectRefFromUrl, validSiteId } from './analytics';
+import { AVATAR_PLACEHOLDER, GITHUB_WORKFLOW_YAML, BASE_COLORS } from '../constants';
 import { COMMON_BLOCK_CSS } from './commonStyles';
 import { buildSocialUrl, formatFollowerCount, getSocialPlatformOption } from '../socialPlatforms';
 
 // --- HELPERS ---
 
-function base64ToBlob(base64: string): Blob | null {
+const bounded = (value: number | undefined, min: number, max: number, fallback: number) =>
+  Number.isFinite(value) ? Math.min(max, Math.max(min, value!)) : fallback;
+
+const safePaint = (value: string | undefined, fallback: string) => {
+  const color = value?.trim();
+  if (!color || !/^[a-z0-9#.,%() /+-]+$/i.test(color)) return fallback;
+  const functions = color.match(/[a-z-]+(?=\()/gi) ?? [];
+  return functions.every(fn => /^(?:rgba?|hsla?|oklch|(?:linear|radial|conic)-gradient)$/i.test(fn))
+    ? color : fallback;
+};
+
+const safeHref = (value?: string): string => {
+  const raw = value?.trim();
+  if (!raw || /[\u0000-\u001f\u007f\\]/.test(raw)) return '';
+  if (/^(?:#|\/(?!\/)|\.\.?\/|\?)/.test(raw)) return raw;
   try {
-    const arr = base64.split(',');
-    const mimeMatch = arr[0].match(/:(.*?);/);
-    if (!mimeMatch) return null;
-    const mime = mimeMatch[1];
-    const bstr = atob(arr[1]);
-    let n = bstr.length;
-    const u8arr = new Uint8Array(n);
-    while (n--) {
-      u8arr[n] = bstr.charCodeAt(n);
-    }
-    return new Blob([u8arr], { type: mime });
-  } catch (e) {
-    return null;
+    const url = new URL(/^[a-z][\w+.-]*:/i.test(raw) ? raw : `https://${raw.replace(/^\/\//, '')}`);
+    return ['https:', 'http:', 'mailto:', 'tel:'].includes(url.protocol) && !url.username && !url.password
+      ? url.href : '';
+  } catch {
+    return '';
   }
-}
+};
+
+// Uploaded raster files keep their MIME type. Generate paths independently of
+// user-supplied block IDs and store repeated image data only once per archive.
+const resolveImages = (data: SiteData, zip?: JSZip): SiteData => {
+  const paths = new Map<string, string>();
+  const resolve = (src: string | undefined, name: string) => {
+    if (!src || src === AVATAR_PLACEHOLDER) return '';
+    const cached = paths.get(src);
+    if (cached) return cached;
+    if (!/^data:/i.test(src)) {
+      const url = safeHref(src);
+      return /^(?:https?:|\/|\.\.?\/)/i.test(url) ? url.replaceAll("'", '%27').replaceAll('<', '%3C').replaceAll('>', '%3E') : '';
+    }
+    const match = /^data:image\/(png|jpe?g|gif|webp|avif|bmp|svg\+xml);base64,([a-z0-9+/]+={0,2})$/i.exec(src);
+    if (!match) {
+      if (zip) throw new Error(`Unsupported image in ${name}. Upload a PNG, JPEG, GIF, WebP or AVIF file.`);
+      return '';
+    }
+    const format = match[1].toLowerCase();
+    // Keep SVG content in the browser's image context, never as a public document.
+    if (!zip || format === 'svg+xml') return src;
+    const filename = `assets/${name}.${format === 'jpeg' ? 'jpg' : format}`;
+    try {
+      const bytes = Uint8Array.from(atob(match[2]), char => char.charCodeAt(0));
+      zip.file(filename, bytes);
+    } catch {
+      throw new Error(`Invalid image in ${name}. Please upload it again.`);
+    }
+    paths.set(src, filename);
+    return filename;
+  };
+  return {
+    ...data,
+    profile: {
+      ...data.profile,
+      avatarUrl: resolve(data.profile.avatarUrl, 'avatar'),
+      backgroundImage: resolve(data.profile.backgroundImage, 'background'),
+    },
+    blocks: data.blocks.map((block, index) => ({
+      ...block,
+      imageUrl: block.type === BlockType.MEDIA || block.type === BlockType.LINK
+        ? resolve(block.imageUrl, `block-${index + 1}`) : '',
+    })),
+  };
+};
 
 function getStyleFromClass(className: string | undefined, type: 'bg' | 'text'): string {
     if (!className) return type === 'bg' ? '#ffffff' : '#000000';
@@ -89,10 +141,10 @@ interface BackgroundConfig {
   backgroundBlur?: number;
 }
 
-const generateCSS = (profileName: string, bgConfig?: BackgroundConfig) => {
-  const bgColor = bgConfig?.backgroundColor || '#f8fafc';
+const generateCSS = (bgConfig: BackgroundConfig) => {
+  const bgColor = safePaint(bgConfig.backgroundColor, '#f8fafc');
   const bgImage = bgConfig?.backgroundImage;
-  const bgBlur = bgConfig?.backgroundBlur || 0;
+  const bgBlur = bounded(bgConfig.backgroundBlur, 0, 20, 0);
 
   const bodyBackground = bgImage
     ? `background-image: url('${bgImage}'); background-size: cover; background-position: center; background-attachment: fixed;`
@@ -113,6 +165,7 @@ ${COMMON_BLOCK_CSS}
 
 body {
   font-family: var(--font-family);
+  background-color: var(--bg-color);
   ${bodyBackground}
   color: var(--text-main);
   min-height: 100vh;
@@ -292,7 +345,7 @@ body {
 
 .bento-grid {
   display: grid;
-  grid-template-columns: 1fr; /* Mobile default */
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--gap);
   grid-auto-rows: 64px;
   grid-auto-flow: dense;
@@ -970,14 +1023,20 @@ footer a:hover {
 /* Responsive */
 /* Mobile: Reset grid positioning to stack blocks naturally */
 @media (max-width: 639px) {
+  .bento-grid { grid-auto-rows: auto; gap: 1rem; }
   .bento-item {
     grid-column: auto !important;
     grid-row: auto !important;
+    min-height: 7rem;
   }
+  .bento-item.media-block, .bento-item.video-block { min-height: 15rem; }
+  .bento-item.social-icon-block { min-height: 4rem; }
+  .bento-item.spacer-block { display: none; }
+  .yt-single, .yt-grid-new { min-height: 15rem; }
 }
 
 @media (min-width: 640px) {
-  .bento-grid { grid-template-columns: repeat(9, 1fr); }
+  .bento-grid { grid-template-columns: repeat(9, minmax(0, 1fr)); }
   .col-span-1 { grid-column: span 1; }
   .col-span-2 { grid-column: span 2; }
   .col-span-3 { grid-column: span 3; }
@@ -1007,6 +1066,15 @@ footer a:hover {
   .profile-socials { justify-content: flex-start; }
 }
 
+.profile-section, .grid-section { min-width: 0; overflow-wrap: anywhere; }
+.avatar-placeholder { display: grid; place-items: center; height: 100%; background: #e2e8f0; font-size: 3rem; }
+a:focus-visible { outline: 3px solid #6d28d9; outline-offset: 3px; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+  body, .bento-item { opacity: 1; transform: none !important; }
+}
+
 `;
 };
 
@@ -1026,7 +1094,8 @@ const escapeAttr = (value: string) => escapeHtml(value);
 const generateJS = (opts: { analytics?: { enabled: boolean; supabaseUrl: string; anonKey: string; siteId: string } }) => `
 document.addEventListener('DOMContentLoaded', () => {
     // --- Apple TV 3D Tilt Effect ---
-    const bentoItems = document.querySelectorAll('.bento-item:not(.no-hover)');
+    const bentoItems = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        ? [] : document.querySelectorAll('.bento-item:not(.no-hover)');
 
     bentoItems.forEach(item => {
         item.addEventListener('mousemove', (e) => {
@@ -1069,109 +1138,109 @@ document.addEventListener('DOMContentLoaded', () => {
     // --- Analytics (page views + outbound clicks via Supabase REST API) ---
     const analytics = ${opts.analytics ? JSON.stringify(opts.analytics) : 'null'};
 
-    // Generate unique visitor ID (persisted in localStorage)
-    const getVisitorId = () => {
-        let id = localStorage.getItem('_ob_vid');
-        if (!id) {
-            id = 'v_' + Math.random().toString(36).substr(2, 9) + Date.now().toString(36);
-            localStorage.setItem('_ob_vid', id);
-        }
-        return id;
-    };
-
-    // Session tracking
-    const sessionStart = Date.now();
-    let maxScroll = 0;
-    let lastActivity = Date.now();
-
-    // Track scroll depth
-    window.addEventListener('scroll', () => {
-        const scrollTop = window.scrollY || document.documentElement.scrollTop;
-        const docHeight = document.documentElement.scrollHeight - window.innerHeight;
-        const scrollPercent = docHeight > 0 ? Math.round((scrollTop / docHeight) * 100) : 0;
-        maxScroll = Math.max(maxScroll, scrollPercent);
-        lastActivity = Date.now();
-    }, { passive: true });
-
-    const track = async (eventType, extra = {}) => {
-        if (!analytics || !analytics.supabaseUrl || !analytics.anonKey) return;
+    if (analytics && ['http:', 'https:'].includes(location.protocol)) {
+        const sessionStart = Date.now();
+        const sessionId = sessionStart.toString(36) + Math.random().toString(36).slice(2);
+        let visitorId = 'v_' + sessionId;
         try {
-            const utm = new URLSearchParams(window.location.search);
-            const payload = {
-                site_id: analytics.siteId,
-                event_type: eventType,
-                visitor_id: getVisitorId(),
-                session_id: sessionStart.toString(36),
-                page_url: window.location.href,
-                referrer: document.referrer || null,
-                utm_source: utm.get('utm_source') || null,
-                utm_medium: utm.get('utm_medium') || null,
-                utm_campaign: utm.get('utm_campaign') || null,
-                utm_term: utm.get('utm_term') || null,
-                utm_content: utm.get('utm_content') || null,
-                user_agent: navigator.userAgent,
-                language: navigator.language,
-                screen_w: window.screen?.width || null,
-                screen_h: window.screen?.height || null,
-                viewport_w: window.innerWidth || null,
-                viewport_h: window.innerHeight || null,
-                timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || null,
-                ...extra
-            };
-            const endpoint = analytics.supabaseUrl + '/rest/v1/openbento_analytics_events';
-            const headers = {
-                'Content-Type': 'application/json',
-                'apikey': analytics.anonKey,
-                'Authorization': 'Bearer ' + analytics.anonKey,
-                'Prefer': 'return=minimal'
-            };
-            fetch(endpoint, {
-                method: 'POST',
-                headers,
-                body: JSON.stringify(payload),
-                keepalive: true
-            }).catch(() => {});
-        } catch (_) {}
-    };
+            visitorId = localStorage.getItem('_ob_vid') || visitorId;
+            localStorage.setItem('_ob_vid', visitorId);
+        } catch { /* Continue with an in-memory visitor id if storage is disabled. */ }
+        let maxScroll = 0;
+        let ended = false;
 
-    // Track page view
-    track('page_view');
+        // Track scroll depth
+        window.addEventListener('scroll', () => {
+            const scrollTop = window.scrollY || document.documentElement.scrollTop;
+            const docHeight = document.documentElement.scrollHeight - window.innerHeight;
+            const scrollPercent = docHeight > 0 ? Math.round((scrollTop / docHeight) * 100) : 0;
+            maxScroll = Math.min(100, Math.max(maxScroll, scrollPercent));
+        }, { passive: true });
 
-    // Track clicks on bento items
-    document.addEventListener('click', (ev) => {
-        const target = ev.target;
-        if (!(target instanceof Element)) return;
-        const link = target.closest('a.bento-item');
-        if (!link) return;
-        track('click', {
-            block_id: link.getAttribute('data-block-id') || null,
-            destination_url: link.getAttribute('href') || null,
-            block_title: link.querySelector('.block-title')?.textContent || null
+        const track = async (eventType, extra = {}) => {
+            try {
+                const utm = new URLSearchParams(window.location.search);
+                const payload = {
+                    site_id: analytics.siteId,
+                    event_type: eventType,
+                    visitor_id: visitorId,
+                    session_id: sessionId,
+                    page_url: location.origin + location.pathname,
+                    referrer: document.referrer ? new URL(document.referrer).origin : null,
+                    utm_source: utm.get('utm_source') || null,
+                    utm_medium: utm.get('utm_medium') || null,
+                    utm_campaign: utm.get('utm_campaign') || null,
+                    utm_term: utm.get('utm_term') || null,
+                    utm_content: utm.get('utm_content') || null,
+                    user_agent: navigator.userAgent,
+                    language: navigator.language,
+                    screen_w: window.screen?.width || null,
+                    screen_h: window.screen?.height || null,
+                    viewport_w: window.innerWidth || null,
+                    viewport_h: window.innerHeight || null,
+                    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || null,
+                    ...extra
+                };
+                const endpoint = analytics.supabaseUrl + '/rest/v1/openbento_analytics_events';
+                const headers = {
+                    'Content-Type': 'application/json',
+                    'apikey': analytics.anonKey,
+                    'Prefer': 'return=minimal'
+                };
+                // Publishable keys are opaque. Only legacy anon JWTs can be bearer tokens.
+                if (!analytics.anonKey.startsWith('sb_publishable_')) {
+                    headers.Authorization = 'Bearer ' + analytics.anonKey;
+                }
+                fetch(endpoint, {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify(payload),
+                    keepalive: true
+                }).catch(() => {});
+            } catch (_) {}
+        };
+
+        // Track page view
+        track('page_view');
+
+        // Track clicks on bento items
+        document.addEventListener('click', (ev) => {
+            const target = ev.target;
+            if (!(target instanceof Element)) return;
+            const link = target.closest('a.bento-item');
+            if (!link) return;
+            track('click', {
+                block_id: link.getAttribute('data-block-id') || null,
+                destination_url: link.href.split(/[?#]/)[0] || null,
+                block_title: link.querySelector('.block-title')?.textContent || null
+            });
+        }, { capture: true });
+
+        // Track session end (time on page, scroll depth)
+        const trackSessionEnd = () => {
+            if (ended) return;
+            ended = true;
+            const duration = Math.round((Date.now() - sessionStart) / 1000);
+            track('session_end', {
+                duration_seconds: duration,
+                scroll_depth: maxScroll,
+                engaged: duration > 10 && maxScroll > 25
+            });
+        };
+
+        // Send session_end on page unload
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'hidden') trackSessionEnd();
         });
-    }, { capture: true });
-
-    // Track session end (time on page, scroll depth)
-    const trackSessionEnd = () => {
-        const duration = Math.round((Date.now() - sessionStart) / 1000);
-        track('session_end', {
-            duration_seconds: duration,
-            scroll_depth: maxScroll,
-            engaged: duration > 10 && maxScroll > 25
-        });
-    };
-
-    // Send session_end on page unload
-    document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'hidden') trackSessionEnd();
-    });
-    window.addEventListener('pagehide', trackSessionEnd);
+        window.addEventListener('pagehide', trackSessionEnd);
+    }
 
     // YouTube Fetcher
+    if (location.protocol === 'file:' || navigator.onLine === false) return;
     const fetchers = document.querySelectorAll('.youtube-fetcher');
     fetchers.forEach(async (el) => {
         const channelId = el.getAttribute('data-channel-id');
         const mode = el.getAttribute('data-mode');
-        const sizeClass = el.getAttribute('data-size') || '';
         if(!channelId) return;
 
         try {
@@ -1190,14 +1259,11 @@ document.addEventListener('DOMContentLoaded', () => {
             // Adaptive video count based on size
             const container = el.querySelector('[data-role="video-container"]');
             const maxVideos = container?.getAttribute('data-max-videos') || 4;
-            const isSmall = sizeClass === 'size-small';
-            const isTall = sizeClass === 'size-tall';
-            
             const videos = entries.slice(0, parseInt(maxVideos)).map(e => ({
                 id: e.getElementsByTagName('yt:videoId')[0]?.textContent,
                 title: e.getElementsByTagName('title')[0]?.textContent,
                 thumb: 'https://img.youtube.com/vi/' + e.getElementsByTagName('yt:videoId')[0]?.textContent + '/mqdefault.jpg'
-            }));
+            })).filter(video => /^[a-zA-Z0-9_-]{11}$/.test(video.id || ''));
 
             if(videos.length === 0) return;
 
@@ -1205,8 +1271,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 if(container) {
                     // New grid design with rounded thumbnails
                     container.innerHTML = videos.slice(0, 4).map(v => {
-                        return \`<a href="https://www.youtube.com/watch?v=\${v.id}" target="_blank" class="yt-thumb-card">
-                            <img src="\${v.thumb}" loading="lazy"/>
+                        return \`<a href="https://www.youtube.com/watch?v=\${v.id}" target="_blank" rel="noopener noreferrer" class="yt-thumb-card">
+                            <img src="\${v.thumb}" alt="Watch video" loading="lazy"/>
                             <div class="yt-overlay">
                                 <div class="yt-play-btn">
                                     <svg width="16" height="16" viewBox="0 0 24 24" fill="white"><polygon points="10 8 16 12 10 16 10 8"/></svg>
@@ -1233,9 +1299,11 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 `;
 
-const generateHtml = (data: SiteData, imageMap: Record<string, string>): string => {
+const generateHtml = (data: SiteData): string => {
   const { profile, blocks } = data;
-  const avatarSrc = imageMap['profile_avatar'] || profile.avatarUrl;
+  const avatar = profile.avatarUrl
+    ? `<img src="${escapeAttr(profile.avatarUrl)}" alt="${escapeAttr(profile.name)}">`
+    : `<span class="avatar-placeholder" aria-hidden="true">${escapeHtml(Array.from(profile.name)[0])}</span>`;
   const showBranding = profile.showBranding !== false;
 
   const resolvedAvatarStyle = profile.avatarStyle || {
@@ -1256,7 +1324,7 @@ const generateHtml = (data: SiteData, imageMap: Record<string, string>): string 
     : '0 25px 50px -12px rgba(0,0,0,0.15)';
   const avatarBorder = resolvedAvatarStyle.border === false
     ? 'none'
-    : `${resolvedAvatarStyle.borderWidth || 4}px solid ${resolvedAvatarStyle.borderColor || '#ffffff'}`;
+    : `${bounded(resolvedAvatarStyle.borderWidth, 0, 32, 4)}px solid ${safePaint(resolvedAvatarStyle.borderColor, '#ffffff')}`;
   const avatarInlineStyle = `border-radius:${avatarRadius}; box-shadow:${avatarShadow}; border:${avatarBorder};`;
 
   const socialHeaderHtml = (() => {
@@ -1266,7 +1334,7 @@ const generateHtml = (data: SiteData, imageMap: Record<string, string>): string 
     const items = accounts.map(account => {
       const option = getSocialPlatformOption(account.platform);
       const label = option?.label || account.platform;
-      const url = buildSocialUrl(account.platform, account.handle);
+      const url = safeHref(buildSocialUrl(account.platform, account.handle));
       const count = profile.showFollowerCount ? formatFollowerCount(account.followerCount) : '';
       const hasCount = Boolean(count);
       const iconColor = option?.brandColor;
@@ -1279,7 +1347,7 @@ const generateHtml = (data: SiteData, imageMap: Record<string, string>): string 
       const cls = hasCount ? 'profile-social' : 'profile-social icon-only';
       const tag = url ? 'a' : 'div';
       const href = url ? `href="${escapeAttr(url)}" target="_blank" rel="noopener noreferrer"` : '';
-      return `<${tag} class="${cls}" ${href}>${iconHtml}${countHtml}</${tag}>`;
+      return `<${tag} class="${cls}" aria-label="${escapeAttr(label)}" ${href}>${iconHtml}${countHtml}</${tag}>`;
     });
 
     return `<div class="profile-socials">${items.join('')}</div>`;
@@ -1297,20 +1365,15 @@ const generateHtml = (data: SiteData, imageMap: Record<string, string>): string 
 
   const renderBlock = (block: BlockData) => {
     let contentHtml = '';
-    const blockImageSrc = block.imageUrl ? (imageMap[`block_${block.id}`] || block.imageUrl) : '';
+    const blockImageSrc = block.imageUrl ?? '';
     let explicitHref: string | null = null;
     let extraClass = '';
 
-    let bgStyle = '';
-    if (block.customBackground) {
-        bgStyle = block.customBackground;
-    } else {
-        bgStyle = getStyleFromClass(block.color, 'bg');
-    }
-
+    const bgStyle = safePaint(block.customBackground, getStyleFromClass(block.color, 'bg'));
     const textStyle = getStyleFromClass(block.textColor, 'text');
     
-    const colSpan = Math.min(block.colSpan, 9);
+    const colSpan = Math.trunc(bounded(block.colSpan, 1, 9, 1));
+    const rowSpan = Math.trunc(bounded(block.rowSpan, 1, 50, 1));
     const colClass = `col-span-${colSpan}`;
     const rowClass = block.rowSpan === 2 ? 'row-span-2' : '';
     const sizeTier = (() => {
@@ -1323,10 +1386,12 @@ const generateHtml = (data: SiteData, imageMap: Record<string, string>): string 
     })();
     const sizeClass = `size-${sizeTier}`;
     const isSpacer = block.type === BlockType.SPACER;
-    const isInteractive = !isSpacer;
+    if (isSpacer) extraClass = 'spacer-block';
+    if (block.type === BlockType.MEDIA || block.type === BlockType.MAP || blockImageSrc) extraClass = 'media-block';
 
     // YOUTUBE
     if (block.type === BlockType.SOCIAL && block.channelId) {
+        extraClass = 'video-block';
         const mode = block.youtubeMode || 'single';
         const isMulti = mode === 'grid' || mode === 'list';
         
@@ -1342,7 +1407,11 @@ const generateHtml = (data: SiteData, imageMap: Record<string, string>): string 
 
         if (isMulti) {
              const subscriberCount = block.subscriberCount ? escapeHtml(block.subscriberCount) : '';
-             const subscribeUrl = safeChannelId ? `https://youtube.com/channel/${safeChannelId}?sub_confirmation=1` : '#';
+             const subscribeUrl = safeChannelId ? `https://youtube.com/channel/${safeChannelId}?sub_confirmation=1` : 'https://youtube.com/';
+             const cached = (block.youtubeVideos ?? []).filter(video => /^[a-zA-Z0-9_-]{11}$/.test(video.id))
+               .slice(0, 4).map(video => `<a class="yt-thumb-card" href="https://www.youtube.com/watch?v=${video.id}" target="_blank" rel="noopener noreferrer">
+                 <img src="https://img.youtube.com/vi/${video.id}/mqdefault.jpg" alt="${escapeAttr(video.title || 'Watch video')}" loading="lazy">
+               </a>`).join('');
              const subCountHtml = subscriberCount ? `<span class="yt-sub-count">${subscriberCount}</span>` : '';
              // Portrait layout if rowSpan >= colSpan (taller or equal)
              const isPortrait = block.rowSpan >= block.colSpan;
@@ -1361,24 +1430,26 @@ const generateHtml = (data: SiteData, imageMap: Record<string, string>): string 
                 </div>
                 <div class="yt-grid-area">
                     <div data-role="video-container" data-max-videos="4" class="yt-video-grid">
-                        <div class="yt-loading">Loading...</div>
+                        ${cached || '<div class="yt-loading">Videos unavailable</div>'}
                     </div>
                 </div>
              </div>`;
         } else {
-             const vidId = block.youtubeVideoId || '';
+             const vidId = block.youtubeVideoId || block.youtubeVideos?.[0]?.id || '';
              // SECURITY: Validate video ID format (alphanumeric, dash, underscore only)
-             const safeVidId = /^[a-zA-Z0-9_-]+$/.test(vidId) ? vidId : '';
+             const safeVidId = /^[a-zA-Z0-9_-]{11}$/.test(vidId) ? vidId : '';
+             const playUrl = safeVidId ? `https://www.youtube.com/watch?v=${safeVidId}`
+               : (safeChannelId ? `https://www.youtube.com/channel/${safeChannelId}` : 'https://www.youtube.com/');
              const bgUrl = safeVidId ? `https://img.youtube.com/vi/${safeVidId}/maxresdefault.jpg` : '';
              contentHtml = `
-             <div ${fetcherAttrs} class="yt-single">
+             <div ${fetcherAttrs} class="youtube-fetcher yt-single">
                 <div class="yt-single-bg" style="background-image:url('${escapeAttr(bgUrl)}');" data-role="bg-image"></div>
                 <div class="yt-single-overlay"></div>
                 <div class="yt-single-content">
                     <div class="yt-single-icon">
                         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2.5 17a24.12 24.12 0 0 1 0-10 2 2 0 0 1 1.4-1.4 49.56 49.56 0 0 1 16.2 0A2 2 0 0 1 21.5 7a24.12 24.12 0 0 1 0 10 2 2 0 0 1-1.4 1.4 49.55 49.55 0 0 1-16.2 0A2 2 0 0 1 2.5 17"/><path d="m10 15 5-3-5-3z"/></svg>
                     </div>
-                    <a href="#" target="_blank" data-role="play-link" class="yt-single-play">
+                    <a href="${playUrl}" rel="noopener noreferrer" aria-label="Watch on YouTube" target="_blank" data-role="play-link" class="yt-single-play">
                         <svg width="24" height="24" viewBox="0 0 24 24" fill="white"><polygon points="10 8 16 12 10 16 10 8"/></svg>
                     </a>
                     <div class="yt-single-info">
@@ -1394,7 +1465,7 @@ const generateHtml = (data: SiteData, imageMap: Record<string, string>): string 
         switch (block.type) {
             case BlockType.MEDIA:
                 const mediaPos = block.mediaPosition || { x: 50, y: 50 };
-                const mediaPosStyle = `object-position: ${mediaPos.x}% ${mediaPos.y}%;`;
+                const mediaPosStyle = `object-position: ${bounded(mediaPos.x, 0, 100, 50)}% ${bounded(mediaPos.y, 0, 100, 50)}%;`;
                 contentHtml = `<img src="${escapeAttr(blockImageSrc)}" class="full-img" style="${mediaPosStyle}" alt="${escapeAttr(block.title || '')}" />`;
                 if (block.title) {
                   contentHtml += `
@@ -1409,8 +1480,9 @@ const generateHtml = (data: SiteData, imageMap: Record<string, string>): string 
                 const location = block.content || 'Paris';
                 const dangerousPatterns = [/^javascript:/i, /^data:/i, /^vbscript:/i, /^file:/i, /^about:/i, /^blob:/i];
                 const isSafeLocation = !dangerousPatterns.some(p => p.test(location.trim()));
+                if (isSafeLocation) explicitHref = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(location)}`;
                 contentHtml = isSafeLocation
-                  ? `<iframe width="100%" height="100%" frameborder="0" sandbox="allow-scripts allow-same-origin" style="position:absolute; inset:0; filter:grayscale(0.5) contrast(1.1); pointer-events:none;" src="https://maps.google.com/maps?q=${encodeURIComponent(location)}&t=&z=13&ie=UTF8&iwloc=&output=embed"></iframe>`
+                  ? `<iframe title="Map of ${escapeAttr(location)}" loading="lazy" width="100%" height="100%" frameborder="0" sandbox="allow-scripts allow-same-origin" style="position:absolute; inset:0; filter:grayscale(0.5) contrast(1.1); pointer-events:none;" src="https://maps.google.com/maps?q=${encodeURIComponent(location)}&t=&z=13&ie=UTF8&iwloc=&output=embed"></iframe>`
                   : `<div style="position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:#9ca3af;">Invalid location</div>`;
                 break;
             case BlockType.TEXT:
@@ -1426,13 +1498,14 @@ const generateHtml = (data: SiteData, imageMap: Record<string, string>): string 
                 if (isLinkWithImage) {
                      const linkMediaPos = block.mediaPosition || { x: 50, y: 50 };
                      contentHtml = `
-                     <div style="position:absolute; inset:0; background-image:url('${escapeAttr(blockImageSrc)}'); background-size:cover; background-position:${linkMediaPos.x}% ${linkMediaPos.y}%;" class="full-img"></div>
+                     <div style="position:absolute; inset:0; background-image:url('${escapeAttr(blockImageSrc)}'); background-size:cover; background-position:${bounded(linkMediaPos.x, 0, 100, 50)}% ${bounded(linkMediaPos.y, 0, 100, 50)}%;" class="full-img"></div>
                      <div class="media-overlay">
                        <div class="media-title">${escapeHtml(block.title) || 'Link'}</div>
                        ${block.subtext ? `<div class="media-subtext">${escapeHtml(block.subtext)}</div>` : ''}
                      </div>`;
                 } else {
                      if (block.type === BlockType.SOCIAL) {
+                       explicitHref = buildSocialUrl(block.socialPlatform, block.socialHandle) || null;
                        const option = getSocialPlatformOption(block.socialPlatform);
                        const label = option?.label || 'Social';
                        const iconColor = resolveIconColor(block.textColor, option?.brandColor);
@@ -1480,11 +1553,12 @@ const generateHtml = (data: SiteData, imageMap: Record<string, string>): string 
         }
     }
 
-    const inferredHref =
-      explicitHref ||
-      (block.content && !block.channelId && block.type !== BlockType.TEXT ? block.content : '');
+    const linkable = block.type === BlockType.LINK || block.type === BlockType.MEDIA ||
+      (block.type === BlockType.SOCIAL && !block.channelId);
+    const inferredHref = safeHref(explicitHref || (linkable ? block.content : ''));
     const tag = inferredHref ? 'a' : 'div';
-    const href = inferredHref ? `href="${escapeAttr(inferredHref)}" target="_blank" rel="noopener noreferrer"` : '';
+    const linkLabel = block.title || getSocialPlatformOption(block.socialPlatform)?.label || block.subtext || inferredHref;
+    const href = inferredHref ? `href="${escapeAttr(inferredHref)}" aria-label="${escapeAttr(linkLabel)}" target="_blank" rel="noopener noreferrer"` : '';
     const analyticsAttrs = [
       `data-block-id="${escapeAttr(block.id)}"`,
       `data-block-type="${escapeAttr(block.type)}"`,
@@ -1492,21 +1566,13 @@ const generateHtml = (data: SiteData, imageMap: Record<string, string>): string 
       block.type === BlockType.SOCIAL && block.socialHandle ? `data-social-handle="${escapeAttr(block.socialHandle)}"` : '',
     ].filter(Boolean).join(' ');
     
-    // Add explicit grid positioning for correct order
-    let gridPosition = '';
-    if (block.gridColumn !== undefined && block.gridRow !== undefined) {
-      gridPosition = `grid-column: ${block.gridColumn} / span ${colSpan}; grid-row: ${block.gridRow} / span ${block.rowSpan};`;
-    } else if (block.gridColumn !== undefined) {
-      gridPosition = `grid-column: ${block.gridColumn} / span ${colSpan}; grid-row: span ${block.rowSpan};`;
-    } else if (block.gridRow !== undefined) {
-      gridPosition = `grid-column: span ${colSpan}; grid-row: ${block.gridRow} / span ${block.rowSpan};`;
-    } else {
-      gridPosition = `grid-column: span ${colSpan}; grid-row: span ${block.rowSpan};`;
-    }
+    const column = block.gridColumn === undefined ? '' : `${Math.trunc(bounded(block.gridColumn, 1, 10 - colSpan, 1))} / `;
+    const row = block.gridRow === undefined ? '' : `${Math.trunc(bounded(block.gridRow, 1, 10000, 1))} / `;
+    const gridPosition = `grid-column: ${column}span ${colSpan}; grid-row: ${row}span ${rowSpan};`;
     const style = `background: ${bgStyle}; color: ${textStyle}; ${gridPosition}`;
-    const noHover = !isInteractive ? 'no-hover' : '';
+    const noHover = inferredHref || block.channelId ? '' : 'no-hover';
 
-    return `<${tag} ${href} ${analyticsAttrs} class="bento-item ${colClass} ${rowClass} ${noHover} ${extraClass} ${sizeClass}" style="${style}">${contentHtml}</${tag}>`;
+    return `<${tag} ${href} ${analyticsAttrs} class="bento-item ${colClass} ${rowClass} ${noHover} ${extraClass} ${sizeClass}" style="${escapeAttr(style)}">${contentHtml}</${tag}>`;
   };
 
   // Background blur overlay div
@@ -1521,7 +1587,6 @@ const generateHtml = (data: SiteData, imageMap: Record<string, string>): string 
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>${escapeHtml(profile.name)}</title>
     <meta name="description" content="${escapeAttr(profile.bio.replace(/\n/g, ' '))}">
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="styles.css">
     <script src="app.js" defer></script>
 </head>
@@ -1530,7 +1595,7 @@ const generateHtml = (data: SiteData, imageMap: Record<string, string>): string 
     <div class="container">
         <!-- Profile -->
         <div class="profile-section">
-            <div class="avatar" style="${avatarInlineStyle}"><img src="${escapeAttr(avatarSrc)}" alt="${escapeAttr(profile.name)}"></div>
+            <div class="avatar" style="${escapeAttr(avatarInlineStyle)}">${avatar}</div>
             <h1 class="profile-name">${escapeHtml(profile.name)}</h1>
             <p class="profile-bio">${escapeHtml(profile.bio)}</p>
             ${socialHeaderHtml}
@@ -1551,31 +1616,12 @@ const generateHtml = (data: SiteData, imageMap: Record<string, string>): string 
 </html>`;
 };
 
-export const generatePreviewSrcDoc = (data: SiteData, opts?: { siteId?: string }) => {
-  const bgConfig: BackgroundConfig = {
-    backgroundColor: data.profile.backgroundColor,
-    backgroundImage: data.profile.backgroundImage,
-    backgroundBlur: data.profile.backgroundBlur,
-  };
-  const css = generateCSS(data.profile.name, bgConfig);
-
-  const analyticsSupabaseUrl = data.profile.analytics?.supabaseUrl?.trim().replace(/\/+$/, '') || '';
-  const analyticsAnonKey = data.profile.analytics?.anonKey?.trim() || '';
-  const analyticsEnabled = !!(data.profile.analytics?.enabled && analyticsSupabaseUrl && analyticsAnonKey && opts?.siteId);
-  const analytics = analyticsEnabled
-    ? {
-        enabled: true,
-        supabaseUrl: analyticsSupabaseUrl,
-        anonKey: analyticsAnonKey,
-        siteId: opts!.siteId!,
-      }
-    : undefined;
-
-  const js = generateJS({ analytics });
-
-  return generateHtml(data, {})
-    .replace('<link rel="stylesheet" href="styles.css">', `<style>${css}</style>`)
-    .replace('<script src="app.js" defer></script>', `<script>${js}</script>`);
+// Preview is intentionally anonymous, even for sites with tracking enabled.
+export const generatePreviewSrcDoc = (data: SiteData) => {
+  const resolved = resolveImages(data);
+  return generateHtml(resolved)
+    .replace('<link rel="stylesheet" href="styles.css">', () => `<style>${generateCSS(resolved.profile)}</style>`)
+    .replace('<script src="app.js" defer></script>', () => `<script>${generateJS({})}</script>`);
 };
 
 export type ExportDeploymentTarget =
@@ -1627,201 +1673,107 @@ node_modules
 dist
 `;
 
-const HEROKU_PACKAGE_JSON = (name: string) => `{
-  "name": "${name.replaceAll('"', '')}",
-  "private": true,
-  "version": "1.0.0",
-  "type": "module",
-  "engines": { "node": "20.x" },
-  "scripts": {
-    "start": "node server.js"
-  }
-}
-`;
+const HEROKU_PACKAGE_JSON = (name: string) => JSON.stringify({
+  name,
+  private: true,
+  version: '1.0.0',
+  type: 'module',
+  engines: { node: '22.x' },
+  scripts: { start: 'node server.js' },
+}, null, 2);
 
-const HEROKU_SERVER_JS = `import http from 'node:http';
+const HEROKU_SERVER_JS = String.raw`import http from 'node:http';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-
-const MIME: Record<string, string> = {
+const root = path.dirname(fileURLToPath(import.meta.url));
+const mime = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
   '.gif': 'image/gif',
-  '.svg': 'image/svg+xml',
-  '.ico': 'image/x-icon',
-  '.txt': 'text/plain; charset=utf-8',
+  '.webp': 'image/webp',
+  '.avif': 'image/avif',
+  '.bmp': 'image/bmp',
 };
 
-const safeJoin = (base: string, target: string) => {
-  const targetPath = path.normalize(path.join(base, target));
-  if (!targetPath.startsWith(base)) return base;
-  return targetPath;
-};
-
-const server = http.createServer(async (req, res) => {
-  try {
-    const reqUrl = new URL(req.url || '/', 'http://localhost');
-    const pathname = decodeURIComponent(reqUrl.pathname);
-
-    let filePath = pathname === '/' ? '/index.html' : pathname;
-    filePath = safeJoin(__dirname, filePath);
-
-    try {
-      const stat = await fs.stat(filePath);
-      if (stat.isDirectory()) filePath = path.join(filePath, 'index.html');
-      const ext = path.extname(filePath);
-      const data = await fs.readFile(filePath);
-      res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
-      res.end(data);
-      return;
-    } catch {
-      // Fallback to index.html (static single-page)
-      const data = await fs.readFile(path.join(__dirname, 'index.html'));
-      res.writeHead(200, { 'Content-Type': MIME['.html'] });
-      res.end(data);
-      return;
-    }
-  } catch {
-    res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('Server error');
+http.createServer(async (req, res) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, { Allow: 'GET, HEAD' });
+    return res.end();
   }
-});
-
-server.listen(process.env.PORT || 3000);
+  try {
+    const url = new URL(req.url || '/', 'http://localhost');
+    const file = url.pathname === '/' ? '/index.html' : url.pathname;
+    if (!['/index.html', '/styles.css', '/app.js'].includes(file) &&
+        !/^\/assets\/[a-z0-9-]+\.(png|jpg|gif|webp|avif|bmp)$/.test(file)) {
+      res.writeHead(404);
+      return res.end();
+    }
+    const data = await fs.readFile(path.join(root, file));
+    res.writeHead(200, {
+      'Content-Type': mime[path.extname(file)],
+      'Content-Length': data.length,
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(req.method === 'HEAD' ? undefined : data);
+  } catch {
+    res.writeHead(404);
+    res.end();
+  }
+}).listen(Number(process.env.PORT || 3000));
 `;
 
 const HEROKU_PROCFILE = `web: npm start
 `;
 
-const generateDeployDocs = (params: {
-  title: string;
-  deploymentTarget: ExportDeploymentTarget;
-  analyticsEnabled: boolean;
-  siteId?: string;
-  analyticsEndpoint?: string;
-}) => {
-  const { title, deploymentTarget, analyticsEnabled, siteId, analyticsEndpoint } = params;
-  return `# Deploy your Bento page
+const deployInstructions: Record<ExportDeploymentTarget, string> = {
+  vercel: 'Import this folder as a Vercel project. Select Other and skip the build. The archive includes vercel.json.',
+  netlify: 'Use Deploy manually in Netlify and drop this folder onto the upload area. The archive includes netlify.toml.',
+  'github-pages': 'Push the contents, including .github/workflows/deploy.yml, to main. Choose GitHub Actions under Settings → Pages.',
+  docker: 'Build with `docker build -t my-bento .` and run `docker run --rm -p 8080:80 my-bento`.',
+  vps: 'Copy the static site to /var/www/bento and use the provided nginx.conf as a starting point.',
+  heroku: 'Deploy this folder as a Node web app. Heroku uses the included Procfile and npm start.',
+};
 
-This export contains a static website:
+type ExportOptions = { siteId?: string; deploymentTarget?: ExportDeploymentTarget };
 
-- \`index.html\`
-- \`styles.css\`
-- \`app.js\`
-- \`assets/\` (optional)
+const publicAnalytics = (data: SiteData, siteId?: string) => {
+  const config = data.profile.analytics;
+  if (!config?.enabled) return undefined;
+  const projectRef = projectRefFromUrl(config.supabaseUrl);
+  const anonKey = config.anonKey?.trim();
+  if (!validSiteId(siteId) || !projectRef || !isPublicKey(anonKey)) {
+    throw new Error('Check the analytics project URL, public key and site ID, or disable analytics before exporting.');
+  }
+  return { enabled: true, supabaseUrl: `https://${projectRef}.supabase.co`, anonKey, siteId };
+};
 
-Selected deployment target: **${deploymentTarget}**
+export const buildSiteArchive = (data: SiteData, opts: ExportOptions = {}) => {
+  const analytics = publicAnalytics(data, opts.siteId);
+  const deploymentTarget = opts.deploymentTarget ?? 'vercel';
+  const base = data.profile.name.normalize('NFKD').toLowerCase().replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-').slice(0, 80).replace(/^-+|-+$/g, '') || 'my';
+  const name = `${base}-bento`;
+  const zip = new JSZip();
+  const resolved = resolveImages(data, zip);
+  zip.file('styles.css', generateCSS(resolved.profile));
+  zip.file('app.js', generateJS({ analytics }));
+  zip.file('index.html', generateHtml(resolved));
+  zip.file('DEPLOY.md', `# Deploy your Bento page on ${deploymentTarget}
+
+Extract the archive before opening index.html. Keep styles.css, app.js and any assets together.
+Use the separate JSON download in the editor for full backups.
+
+${deployInstructions[deploymentTarget]}
 
 ## Analytics
 
-- Enabled: **${analyticsEnabled ? 'yes' : 'no'}**
-${analyticsEnabled ? `- Site ID: \`${siteId}\`\n- Track endpoint: \`${analyticsEndpoint}\`` : ''}
-
-## Deploy options
-
-### Vercel
-
-- Import the unzipped folder as a Vercel project (Framework: Other / No build)
-- This package includes \`vercel.json\`
-
-### Netlify
-
-- Drag & drop the unzipped folder into Netlify “Deploy manually”
-- This package includes \`netlify.toml\`
-
-### GitHub Pages (GitHub Actions)
-
-- Create a repository, push the unzipped files to \`main\`
-- In GitHub: Settings → Pages → Source: GitHub Actions
-- This package includes \`.github/workflows/deploy.yml\`
-
-### Docker (nginx)
-
-- Build: \`docker build -t my-bento .\`
-- Run: \`docker run --rm -p 8080:80 my-bento\`
-- This package includes \`Dockerfile\` + \`nginx.conf\`
-
-### VPS (nginx)
-
-- Copy files to your server (example: \`/var/www/bento\`)
-- Use the provided \`nginx.conf\` as a starting point (adjust the \`root\` path)
-
-### Heroku
-
-- This package includes \`server.js\` + \`Procfile\` + \`package.json\`
-- Deploy as a simple Node web app serving static files.
-`;
-};
-
-export const exportSite = async (
-  data: SiteData,
-  opts?: { siteId?: string; deploymentTarget?: ExportDeploymentTarget },
-) => {
-  const zip = new JSZip();
-  const folderAssets = zip.folder("assets");
-  const imageMap: Record<string, string> = {};
-
-  if (data.profile.avatarUrl.startsWith('data:image')) {
-      const blob = base64ToBlob(data.profile.avatarUrl);
-      if (blob && folderAssets) {
-          folderAssets.file("avatar.png", blob);
-          imageMap['profile_avatar'] = "assets/avatar.png";
-      }
-  }
-  for (const block of data.blocks) {
-      if (block.imageUrl && block.imageUrl.startsWith('data:image')) {
-          const blob = base64ToBlob(block.imageUrl);
-          if (blob && folderAssets) {
-              const filename = `block-${block.id}.png`;
-              folderAssets.file(filename, blob);
-              imageMap[`block_${block.id}`] = `assets/${filename}`;
-          }
-      }
-  }
-
-  const bgConfig: BackgroundConfig = {
-    backgroundColor: data.profile.backgroundColor,
-    backgroundImage: data.profile.backgroundImage,
-    backgroundBlur: data.profile.backgroundBlur,
-  };
-  zip.file("styles.css", generateCSS(data.profile.name, bgConfig));
-
-  const analyticsSupabaseUrl = data.profile.analytics?.supabaseUrl?.trim().replace(/\/+$/, '') || '';
-  const analyticsAnonKey = data.profile.analytics?.anonKey?.trim() || '';
-  const analyticsEnabled = !!(data.profile.analytics?.enabled && analyticsSupabaseUrl && analyticsAnonKey && opts?.siteId);
-  const analytics = analyticsEnabled
-    ? {
-        enabled: true,
-        supabaseUrl: analyticsSupabaseUrl,
-        anonKey: analyticsAnonKey,
-        siteId: opts!.siteId!,
-      }
-    : undefined;
-
-  zip.file("app.js", generateJS({ analytics }));
-  zip.file("index.html", generateHtml(data, imageMap));
-  zip.file("data.json", JSON.stringify(data, null, 2));
-
-  const deploymentTarget: ExportDeploymentTarget = opts?.deploymentTarget ?? 'vercel';
-
-  zip.file(
-    "DEPLOY.md",
-    generateDeployDocs({
-      title: data.profile.name,
-      deploymentTarget,
-      analyticsEnabled,
-      siteId: opts?.siteId,
-      analyticsEndpoint: analyticsSupabaseUrl ? `${analyticsSupabaseUrl}/rest/v1/openbento_analytics_events` : undefined,
-    }),
-  );
+${analytics ? `This page sends events for ${analytics.siteId} to ${analytics.supabaseUrl} when served over HTTP or HTTPS.` : 'Tracking is disabled.'}
+`);
 
   switch (deploymentTarget) {
     case 'github-pages':
@@ -1843,11 +1795,15 @@ export const exportSite = async (
       break;
     case 'heroku':
       zip.file("Procfile", HEROKU_PROCFILE);
-      zip.file("package.json", HEROKU_PACKAGE_JSON(`${data.profile.name.replace(/\s+/g, '-').toLowerCase()}-bento`));
+      zip.file("package.json", HEROKU_PACKAGE_JSON(name));
       zip.file("server.js", HEROKU_SERVER_JS);
       break;
   }
 
-  const content = await zip.generateAsync({ type: "blob" });
-  saveAs(content, `${data.profile.name.replace(/\s+/g, '-').toLowerCase()}-bento-${deploymentTarget}.zip`);
+  return { zip, filename: `${name}-${deploymentTarget}.zip` };
+};
+
+export const exportSite = async (data: SiteData, opts?: ExportOptions) => {
+  const { zip, filename } = buildSiteArchive(data, opts);
+  saveAs(await zip.generateAsync({ type: 'blob' }), filename);
 };

@@ -66,6 +66,26 @@ npm run build
 
 The built files will be in the `dist` directory.
 
+### Backups and static exports
+
+Use **Export as JSON** to back up an editable project. Importing the file creates a separate bento with fresh IDs and restores profile styling, links, background settings and block positions. Keep the backup private. If the editor reports a storage error, download the current JSON before closing the tab.
+
+Use **Deploy** to download a public site. Choose the target, unzip the archive and follow its `DEPLOY.md`. The archive contains only the generated site and deployment files. Uploaded images travel with the page. External image URLs, social icons, maps and fresh YouTube data still require a connection. Local previews and pages opened directly from disk do not send analytics events.
+
+See [Analytics](ANALYTICS.md) for the optional local setup and dashboard.
+
+### Local checks
+
+With Node.js 20.19+ or 22.12+ and installed dependencies, run the following commands at the repository root.
+
+```bash
+npm run typecheck
+npm test
+npm run build
+```
+
+The tests use synthetic browser storage, unpack all six deployment formats and simulate analytics events without contacting Supabase.
+
 ## 🤝 Contributing
 
 Contributions are welcome! Please read our [Contributing Guide](CONTRIBUTING.md) and [Code of Conduct](CODE_OF_CONDUCT.md) before submitting a pull request.

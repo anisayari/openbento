@@ -52,8 +52,12 @@ const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
 
   const handleCreateBento = () => {
     if (newName.trim()) {
-      const newBento = createBento(newName.trim());
-      onBentoChange(newBento);
+      try {
+        onBentoChange(createBento(newName.trim()));
+      } catch {
+        alert('Could not create a bento. Check browser storage and available space.');
+        return;
+      }
       setIsCreating(false);
       setNewName('');
       setIsOpen(false);
@@ -78,7 +82,10 @@ const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
     const confirmDelete = window.confirm(`Delete "${bentoToDelete.name}"? This cannot be undone.`);
     if (!confirmDelete) return;
 
-    deleteBento(bentoId);
+    if (!deleteBento(bentoId)) {
+      alert('Could not delete the bento. Check browser storage.');
+      return;
+    }
     const updatedBentos = getAllBentos();
     setBentos(updatedBentos);
 

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { getActiveBentoId, getBento } from '../services/storageService';
 import { motion } from 'framer-motion';
 import {
   ArrowLeft, BarChart3, Users, MousePointerClick, Clock,
@@ -23,6 +24,7 @@ type AnalyticsEvent = {
   language: string | null;
   screen_w: number | null;
   screen_h: number | null;
+  viewport_w: number | null;
   visitor_id: string | null;
   session_id: string | null;
   duration_seconds: number | null;
@@ -37,86 +39,55 @@ const AnalyticsPage: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [days, setDays] = useState(7);
-  const [dbPassword, setDbPassword] = useState(() => {
-    // Load from sessionStorage if available
-    if (typeof window !== 'undefined') {
-      return sessionStorage.getItem('openbento_db_password') || '';
-    }
-    return '';
+  const [site] = useState(() => {
+    const id = getActiveBentoId();
+    return id ? getBento(id) : null;
   });
-  const [projectUrl, setProjectUrl] = useState('');
+  const [dbPassword, setDbPassword] = useState('');
+  const [projectUrl, setProjectUrl] = useState(site?.data.profile.analytics?.supabaseUrl ?? '');
   const [isConfigured, setIsConfigured] = useState(false);
-  const [initialLoading, setInitialLoading] = useState(true);
+  const [truncated, setTruncated] = useState(false);
 
-  // Save password to sessionStorage when it changes
   useEffect(() => {
-    if (dbPassword) {
-      sessionStorage.setItem('openbento_db_password', dbPassword);
-    }
-  }, [dbPassword]);
-
-  // Load config on mount and auto-fetch if password is saved
-  useEffect(() => {
-    fetch('/__openbento/config')
+    // Remove credentials left in this tab by older versions.
+    try { sessionStorage.removeItem('openbento_db_password'); } catch { /* Storage may be disabled. */ }
+    if (!import.meta.env.DEV || projectUrl) return;
+    const controller = new AbortController();
+    fetch('/__openbento/config', { signal: controller.signal })
       .then(r => r.json())
       .then(data => {
-        if (data.ok && data.config?.projectUrl) {
-          setProjectUrl(data.config.projectUrl);
-          // If we have both URL and saved password, auto-fetch
-          const savedPassword = sessionStorage.getItem('openbento_db_password');
-          if (savedPassword) {
-            setDbPassword(savedPassword);
-          }
-        }
+        if (data.ok && data.config?.projectUrl) setProjectUrl(prev => prev || data.config.projectUrl);
       })
-      .catch(() => {})
-      .finally(() => setInitialLoading(false));
+      .catch(() => {});
+    return () => controller.abort();
   }, []);
 
-  const fetchAnalytics = async (customDays?: number) => {
-    const daysToFetch = customDays ?? days;
+  const fetchAnalytics = async (daysToFetch = days) => {
+    if (loading || !site) return;
     if (!projectUrl || !dbPassword) {
       setError('Please enter your Supabase URL and database password');
       return;
     }
-
     setLoading(true);
     setError(null);
-
     try {
       const res = await fetch('/__openbento/analytics/fetch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ projectUrl, dbPassword, days: daysToFetch }),
+        body: JSON.stringify({ projectUrl, dbPassword, siteId: site.id, days: daysToFetch }),
       });
-
       const data = await res.json();
-      if (data.ok) {
-        setEvents(data.events || []);
-        setIsConfigured(true);
-      } else {
-        setError(data.error || 'Failed to fetch analytics');
-      }
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Failed to fetch analytics');
+      setEvents(data.events);
+      setTruncated(data.truncated);
+      setDays(daysToFetch);
+      setIsConfigured(true);
     } catch (e) {
-      setError('Network error: ' + (e as Error).message);
+      setError((e as Error).message);
     } finally {
       setLoading(false);
     }
   };
-
-  // Auto-fetch when config is ready
-  useEffect(() => {
-    if (!initialLoading && projectUrl && dbPassword && !isConfigured) {
-      fetchAnalytics();
-    }
-  }, [initialLoading, projectUrl, dbPassword]);
-
-  // Auto-refresh when days change (if already configured)
-  useEffect(() => {
-    if (isConfigured && projectUrl && dbPassword) {
-      fetchAnalytics(days);
-    }
-  }, [days]);
 
   // Compute analytics stats
   const stats = useMemo(() => {
@@ -129,11 +100,11 @@ const AnalyticsPage: React.FC = () => {
     const totalClicks = clicks.length;
 
     // Average session duration
-    const durations = sessions.map(s => s.duration_seconds).filter((d): d is number => d !== null);
+    const durations = sessions.map(s => s.duration_seconds).filter((d): d is number => Number.isFinite(d));
     const avgDuration = durations.length > 0 ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length) : 0;
 
     // Average scroll depth
-    const scrolls = sessions.map(s => s.scroll_depth).filter((d): d is number => d !== null);
+    const scrolls = sessions.map(s => s.scroll_depth).filter((d): d is number => Number.isFinite(d));
     const avgScroll = scrolls.length > 0 ? Math.round(scrolls.reduce((a, b) => a + b, 0) / scrolls.length) : 0;
 
     // Engagement rate
@@ -144,7 +115,7 @@ const AnalyticsPage: React.FC = () => {
     const ctr = totalPageViews > 0 ? Math.round((totalClicks / totalPageViews) * 100) : 0;
 
     // Traffic sources
-    const sources: Record<string, number> = {};
+    const sources: Record<string, number> = Object.create(null);
     pageViews.forEach(e => {
       let source = 'Direct';
       if (e.utm_source) source = e.utm_source;
@@ -157,7 +128,7 @@ const AnalyticsPage: React.FC = () => {
     });
 
     // Top clicks
-    const clicksByBlock: Record<string, { count: number; title: string; url: string }> = {};
+    const clicksByBlock: Record<string, { count: number; title: string; url: string }> = Object.create(null);
     clicks.forEach(e => {
       const key = e.block_id || 'unknown';
       if (!clicksByBlock[key]) {
@@ -169,14 +140,14 @@ const AnalyticsPage: React.FC = () => {
     // Device breakdown
     const devices = { desktop: 0, tablet: 0, mobile: 0 };
     pageViews.forEach(e => {
-      const w = e.screen_w || e.viewport_w || 0;
+      const w = e.viewport_w || e.screen_w || 0;
       if (w >= 1024) devices.desktop++;
       else if (w >= 768) devices.tablet++;
       else devices.mobile++;
     });
 
     // Browser breakdown (from user agent)
-    const browsers: Record<string, number> = {};
+    const browsers: Record<string, number> = Object.create(null);
     pageViews.forEach(e => {
       const ua = e.user_agent || '';
       let browser = 'Other';
@@ -188,14 +159,14 @@ const AnalyticsPage: React.FC = () => {
     });
 
     // Views by day
-    const viewsByDay: Record<string, number> = {};
+    const viewsByDay: Record<string, number> = Object.create(null);
     pageViews.forEach(e => {
       const day = e.created_at.split('T')[0];
       viewsByDay[day] = (viewsByDay[day] || 0) + 1;
     });
 
     // Languages
-    const languages: Record<string, number> = {};
+    const languages: Record<string, number> = Object.create(null);
     pageViews.forEach(e => {
       const lang = (e.language || 'unknown').split('-')[0];
       languages[lang] = (languages[lang] || 0) + 1;
@@ -225,15 +196,12 @@ const AnalyticsPage: React.FC = () => {
     return `${mins}m ${secs}s`;
   };
 
-  // Show loading while checking config
-  if (initialLoading) {
+  if (!import.meta.env.DEV || !site) {
     return (
-      <div className="min-h-screen bg-gray-50 flex items-center justify-center">
-        <div className="text-center">
-          <RefreshCw size={32} className="animate-spin text-violet-600 mx-auto mb-4" />
-          <p className="text-gray-500">Loading analytics...</p>
-        </div>
-      </div>
+      <main className="p-8 text-center">
+        Open the local development server and select a saved bento to view analytics.
+        <a className="block underline" href={import.meta.env.BASE_URL}>Back to Builder</a>
+      </main>
     );
   }
 
@@ -242,7 +210,7 @@ const AnalyticsPage: React.FC = () => {
     return (
       <div className="min-h-screen bg-gray-50 p-8">
         <div className="max-w-lg mx-auto">
-          <a href="/" className="inline-flex items-center gap-2 text-gray-500 hover:text-gray-900 mb-8">
+          <a href={import.meta.env.BASE_URL} className="inline-flex items-center gap-2 text-gray-500 hover:text-gray-900 mb-8">
             <ArrowLeft size={20} />
             Back to Builder
           </a>
@@ -259,37 +227,30 @@ const AnalyticsPage: React.FC = () => {
             </div>
 
             <div className="space-y-4">
-              {!projectUrl && (
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Supabase Project URL</label>
-                  <input
-                    type="text"
-                    value={projectUrl}
-                    onChange={(e) => setProjectUrl(e.target.value)}
-                    placeholder="https://xxxxx.supabase.co"
-                    className="w-full px-4 py-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-violet-500 focus:border-transparent"
-                  />
-                </div>
-              )}
-
-              {projectUrl && (
-                <div className="p-3 bg-gray-50 rounded-xl text-sm text-gray-600 flex items-center gap-2">
-                  <Globe size={16} className="text-gray-400" />
-                  <span className="truncate">{projectUrl}</span>
-                </div>
-              )}
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">Supabase Project URL</label>
+                <input
+                  type="url"
+                  value={projectUrl}
+                  disabled={loading}
+                  onChange={(e) => setProjectUrl(e.target.value)}
+                  placeholder="https://xxxxx.supabase.co"
+                  className="w-full px-4 py-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-violet-500 focus:border-transparent"
+                />
+              </div>
 
               <div>
                 <label className="block text-sm font-medium text-gray-700 mb-1">Database Password</label>
                 <input
                   type="password"
                   value={dbPassword}
+                  disabled={loading}
                   onChange={(e) => setDbPassword(e.target.value)}
                   placeholder="Your Supabase DB password"
                   className="w-full px-4 py-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-violet-500 focus:border-transparent"
                   autoFocus={!!projectUrl}
                 />
-                <p className="text-xs text-gray-400 mt-1">Stored in session only (cleared when browser closes)</p>
+                <p className="text-xs text-gray-400 mt-1">Kept in memory only until you leave this page.</p>
               </div>
 
               {error && (
@@ -300,7 +261,7 @@ const AnalyticsPage: React.FC = () => {
 
               <button
                 onClick={() => fetchAnalytics()}
-                disabled={loading || !dbPassword}
+                disabled={loading || !projectUrl || !dbPassword}
                 className="w-full py-3 bg-violet-600 text-white rounded-xl font-semibold hover:bg-violet-700 transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
               >
                 {loading ? (
@@ -338,12 +299,12 @@ const AnalyticsPage: React.FC = () => {
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4">
           <div className="flex items-center justify-between gap-4">
             <div className="flex items-center gap-3 min-w-0">
-              <a href="/" className="p-2 hover:bg-gray-100 rounded-lg transition-colors shrink-0">
+              <a href={import.meta.env.BASE_URL} className="p-2 hover:bg-gray-100 rounded-lg transition-colors shrink-0">
                 <ArrowLeft size={20} className="text-gray-600" />
               </a>
               <div className="min-w-0">
                 <h1 className="text-lg sm:text-xl font-bold text-gray-900 truncate">Analytics</h1>
-                <p className="text-xs sm:text-sm text-gray-500">{events.length} events</p>
+                <p className="text-xs sm:text-sm text-gray-500">{site.name} · {events.length} events</p>
               </div>
             </div>
 
@@ -353,7 +314,8 @@ const AnalyticsPage: React.FC = () => {
                 {periodOptions.map((option) => (
                   <button
                     key={option.value}
-                    onClick={() => setDays(option.value)}
+                    disabled={loading}
+                    onClick={() => fetchAnalytics(option.value)}
                     className={`px-2 sm:px-3 py-1.5 rounded-md text-xs sm:text-sm font-medium transition-all ${
                       days === option.value
                         ? 'bg-white text-violet-600 shadow-sm'
@@ -380,6 +342,12 @@ const AnalyticsPage: React.FC = () => {
       </header>
 
       <main className="max-w-7xl mx-auto px-6 py-8">
+        {error && <p role="alert" className="mb-4 text-red-700">{error} Showing the previous results.</p>}
+        {truncated && (
+          <p role="status" className="mb-4 text-amber-800">
+            Statistics cover only the newest {events.length.toLocaleString()} events. Choose a shorter period for full totals.
+          </p>
+        )}
         {/* Key Metrics */}
         <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-8">
           <MetricCard

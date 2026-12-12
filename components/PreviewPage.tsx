@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import type { AvatarStyle, BlockData, SavedBento } from '../types';
 import { generatePreviewSrcDoc } from '../services/exportService';
-import { getBento, getOrCreateActiveBento, setActiveBentoId } from '../services/storageService';
+import { getBento, getActiveBentoId } from '../services/storageService';
 import Block from './Block';
 import { buildSocialUrl, formatFollowerCount, getSocialPlatformOption } from '../socialPlatforms';
 
@@ -14,16 +14,13 @@ const PreviewPage: React.FC = () => {
     const requestedId = params.get('id')?.trim();
     const requestedMode = params.get('mode');
     setMode(requestedMode === 'export' ? 'export' : 'builder');
-    const requested = requestedId ? getBento(requestedId) : null;
-
-    const resolved = requested || getOrCreateActiveBento();
-    if (requested) setActiveBentoId(requested.id);
-    setBento(resolved);
+    const id = requestedId || getActiveBentoId();
+    setBento(id ? getBento(id) : null);
   }, []);
 
   const srcDoc = useMemo(() => {
     if (!bento || mode !== 'export') return '';
-    return generatePreviewSrcDoc(bento.data, { siteId: bento.id });
+    return generatePreviewSrcDoc(bento.data);
   }, [bento, mode]);
 
   const getAvatarClasses = (style?: AvatarStyle) => {
@@ -59,7 +56,7 @@ const PreviewPage: React.FC = () => {
   if (!bento) {
     return (
       <div className="min-h-screen bg-[#F7F7F7] flex items-center justify-center text-gray-400">
-        Loading...
+        No saved bento to preview.
       </div>
     );
   }
@@ -67,7 +64,7 @@ const PreviewPage: React.FC = () => {
   if (mode === 'export') {
     return (
       <div className="min-h-screen bg-gray-100">
-        <iframe title="Preview" srcDoc={srcDoc} className="w-full h-screen border-0" />
+        <iframe title="Preview" sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox" srcDoc={srcDoc} className="w-full h-screen border-0" />
       </div>
     );
   }

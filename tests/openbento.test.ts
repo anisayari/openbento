@@ -1,0 +1,194 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { runInNewContext, Script } from 'node:vm';
+import JSZip from 'jszip';
+import { BlockType, type SiteData } from '../types';
+import { isPublicKey, projectRefFromUrl } from '../services/analytics';
+import { analyticsQuery, EVENT_LIMIT, parseAnalyticsRows } from '../services/analyticsQuery';
+import { buildSiteArchive, generatePreviewSrcDoc } from '../services/exportService';
+import {
+  createBento, exportBentoToJSON, getActiveBentoId, getAllBentos, getBento,
+  importBentoFromJSON, initializeApp, parseBentoJSON, updateBentoData,
+} from '../services/storageService';
+
+function mockStorage() {
+  const values = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => { values.set(key, value); },
+    removeItem: (key: string) => { values.delete(key); },
+  };
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage });
+  return storage;
+}
+
+function example(): SiteData {
+  return {
+    gridVersion: 2,
+    profile: {
+      name: 'Élodie / "Studio"',
+      bio: 'A & B\nDesign',
+      avatarUrl: 'data:image/jpeg;base64,/9j/2Q==',
+      avatarStyle: { shape: 'circle', border: false, shadow: false, borderWidth: 0 },
+      theme: 'dark', primaryColor: 'blue', showBranding: false,
+      showSocialInHeader: true, showFollowerCount: false,
+      socialAccounts: [{ platform: 'github', handle: 'example', followerCount: 123 }],
+      backgroundImage: 'data:image/webp;base64,UklGRg==', backgroundBlur: 0, backgroundColor: '#fdfdfd',
+      analytics: { enabled: false, supabaseUrl: 'https://example.supabase.co', anonKey: 'disabled-key' },
+    },
+    blocks: [{ id: 'media/one', type: BlockType.MEDIA, imageUrl: 'data:image/jpeg;base64,/9j/2Q==', colSpan: 3, rowSpan: 2 }],
+  };
+}
+
+test('backups restore the full profile while assigning independent IDs', () => {
+  mockStorage();
+  const data = example();
+  const original = createBento('Original');
+  assert.equal(updateBentoData(original.id, data, 'Renamed'), true);
+  const backup = exportBentoToJSON(getBento(original.id)!);
+  const restored = importBentoFromJSON(backup);
+  assert.notEqual(restored.id, original.id);
+  assert.notEqual(restored.data.blocks[0].id, backup.blocks[0].id);
+  assert.equal(restored.name, 'Renamed');
+  assert.deepEqual(restored.data.profile, data.profile);
+  assert.equal(getActiveBentoId(), restored.id);
+  assert.equal(getAllBentos().length, 2);
+});
+
+test('bad files, storage corruption and quota errors preserve the current bento', () => {
+  const storage = mockStorage();
+  const original = createBento('Original');
+  const data = example();
+  for (const invalid of [null, {}, { ...data, profile: { socialAccounts: {} } },
+    { ...data, blocks: [{ ...data.blocks[0], rowSpan: -1 }] },
+    { ...data, blocks: [{ ...data.blocks[0], mediaPosition: { x: 0, y: '50' } }] }]) {
+    assert.throws(() => importBentoFromJSON(invalid));
+  }
+  assert.equal(getAllBentos().length, 1);
+  storage.setItem('openbento_bentos', '{broken');
+  assert.throws(() => importBentoFromJSON(data), /storage/);
+  assert.equal(storage.getItem('openbento_bentos'), '{broken');
+  storage.setItem('openbento_bentos', JSON.stringify([original]));
+  storage.setItem = () => { throw new Error('QuotaExceeded'); };
+  assert.throws(() => importBentoFromJSON(data), /storage/);
+  assert.equal(updateBentoData(original.id, data), false);
+  assert.equal(getActiveBentoId(), original.id);
+  assert.deepEqual(getBento(original.id), original);
+});
+
+test('concurrent first loads share a single template at the configured Vite base path', async t => {
+  mockStorage();
+  const fetchTemplate = t.mock.method(globalThis, 'fetch', async (url: string) => {
+    assert.equal(url, '/openbento/bentos/default.json');
+    return new Response(readFileSync('public/bentos/default.json'));
+  });
+  const [first, second] = await Promise.all([initializeApp(), initializeApp()]);
+  assert.equal(fetchTemplate.mock.callCount(), 1);
+  assert.equal(first.id, second.id);
+  assert.equal(getAllBentos().length, 1);
+  assert.equal(first.data.blocks.length, JSON.parse(readFileSync('public/bentos/default.json', 'utf8')).blocks.length);
+});
+
+test('every deployment archive unzips, uses MIME-correct unique files and omits editor data', async () => {
+  const targets = {
+    'github-pages': '.github/workflows/deploy.yml', docker: 'Dockerfile', vercel: 'vercel.json',
+    heroku: 'server.js', vps: 'nginx.conf', netlify: 'netlify.toml',
+  } as const;
+  const data = example();
+  data.blocks.push({ ...data.blocks[0], id: '../../nested', imageUrl: 'data:image/gif;base64,R0lGOA==' });
+  for (const deploymentTarget of Object.keys(targets) as (keyof typeof targets)[]) {
+    const { zip, filename } = buildSiteArchive(data, { deploymentTarget });
+    assert.equal(filename, `elodie-studio-bento-${deploymentTarget}.zip`);
+    assert.ok(zip.file(targets[deploymentTarget]));
+    const archive = await JSZip.loadAsync(await zip.generateAsync({ type: 'uint8array' }), { checkCRC32: true });
+    const text = (name: string) => archive.file(name)!.async('string');
+    const files = Object.keys(archive.files);
+    assert.deepEqual(files.filter(name => /^assets\/.+/.test(name)), ['assets/avatar.jpg', 'assets/background.webp', 'assets/block-2.gif']);
+    assert.equal(await archive.file('assets/avatar.jpg')!.async('base64'), '/9j/2Q==');
+    assert.match(await text('styles.css'), /assets\/background.webp/);
+    const html = await text('index.html');
+    assert.equal(html.split('assets/avatar.jpg').length - 1, 2);
+    assert.match(html, /assets\/block-2.gif/);
+    assert.equal(archive.file('data.json'), null);
+    assert.doesNotMatch(html + await text('app.js') + await text('DEPLOY.md'), /disabled-key|example\.supabase\.co/);
+    new Script(await text('app.js'));
+    if (deploymentTarget === 'heroku') {
+      assert.equal(JSON.parse(await text('package.json')).name, 'elodie-studio-bento');
+      const check = spawnSync(process.execPath, ['--input-type=module', '--check'], {
+        input: await text('server.js'), encoding: 'utf8',
+      });
+      assert.equal(check.status, 0, check.stderr);
+    }
+  }
+});
+
+test('preview encodes text, constrains styles and links, and uses cached video URLs offline', () => {
+  const data = example();
+  data.profile.name = '<Artist & Designer>';
+  data.profile.backgroundColor = 'red; invalid: value';
+  data.profile.analytics = { enabled: true, supabaseUrl: 'https://example.supabase.co', anonKey: 'sb_publishable_sample' };
+  const channelId = 'UC' + 'a'.repeat(22);
+  const video = { id: 'A_b12345678', title: 'Studio & craft', thumbnail: '' };
+  data.blocks = [
+    { ...data.blocks[0], type: BlockType.LINK, content: 'example.org/contact', customBackground: '#abc' },
+    { ...data.blocks[0], type: BlockType.LINK, content: 'file:///local', customBackground: 'blue; invalid: value' },
+    { ...data.blocks[0], type: BlockType.SOCIAL, channelId, youtubeVideoId: video.id },
+    { ...data.blocks[0], type: BlockType.SOCIAL, channelId, youtubeMode: 'grid', youtubeVideos: [video] },
+  ];
+  const preview = generatePreviewSrcDoc(parseBentoJSON(data));
+  assert.match(preview, /&lt;Artist &amp; Designer&gt;/);
+  assert.match(preview, /href="https:\/\/example.org\/contact"/);
+  assert.equal(preview.split(`href="https://www.youtube.com/watch?v=${video.id}"`).length - 1, 2);
+  assert.doesNotMatch(preview, /file:\/+local|invalid: value|sb_publishable_sample|Loading\.\.\./);
+  assert.match(preview, /prefers-reduced-motion/);
+});
+
+test('only public keys and HTTPS project origins may be included in an export', () => {
+  const key = (role: string) => `abc.${Buffer.from(JSON.stringify({ role })).toString('base64url')}.xyz`;
+  assert.equal(isPublicKey(key('anon')), true);
+  assert.equal(isPublicKey(key('service_role')), false);
+  assert.equal(isPublicKey('sb_secret_sample'), false);
+  assert.equal(projectRefFromUrl('https://example.supabase.co/'), 'example');
+  assert.equal(projectRefFromUrl('http://example.supabase.co/'), null);
+  const data = example();
+  data.profile.analytics = { enabled: true, anonKey: 'sb_secret_sample', supabaseUrl: 'https://example.supabase.co' };
+  assert.throws(() => buildSiteArchive(data, { siteId: 'site-a' }), /public key/);
+});
+
+test('dashboard rejects invalid periods and reports when its newest events are truncated', () => {
+  for (const id of ['', undefined, ' ', 'a'.repeat(129)]) assert.equal(analyticsQuery(id, 7), null);
+  for (const days of [0, -1, 366, 1.5, '7days', null]) assert.equal(analyticsQuery('site-a', days), null);
+  assert.match(analyticsQuery('site-a', 365)!, /site_id = 'site-a'.*365 days/);
+  const record = { block_title: 'A | B\nC', engaged: false, referrer: null, duration_seconds: 0 };
+  const line = JSON.stringify(record) + '\n';
+  assert.deepEqual(parseAnalyticsRows(line), { events: [record], count: 1, truncated: false });
+  const result = parseAnalyticsRows(line.repeat(EVENT_LIMIT + 1));
+  assert.equal(result.count, EVENT_LIMIT);
+  assert.equal(result.truncated, true);
+});
+
+test('tracking deduplicates session end and skips offline files, even without storage', async () => {
+  const data = example();
+  data.profile.analytics = { enabled: true, anonKey: 'sb_publishable_sample', supabaseUrl: 'https://example.supabase.co' };
+  const { zip } = buildSiteArchive(data, { siteId: 'site-a' });
+  const app = await zip.file('app.js')!.async('string');
+  for (const protocol of ['https:', 'file:']) {
+    const listeners = new Map<string, () => void>();
+    const addEventListener = (name: string, cb: () => void) => listeners.set(name, cb);
+    const payloads: { event_type: string; page_url: string }[] = [];
+    const location = new URL(`${protocol}//example.org/bento/?private=yes#internal`);
+    runInNewContext(app, {
+      document: { visibilityState: 'hidden', querySelectorAll: () => [], addEventListener },
+      window: { matchMedia: () => ({ matches: true }), addEventListener, location },
+      location, navigator: { onLine: false }, URL, URLSearchParams,
+      fetch: async (_url: string, options: RequestInit) => { payloads.push(JSON.parse(String(options.body))); },
+    });
+    listeners.get('DOMContentLoaded')!();
+    listeners.get('visibilitychange')?.();
+    listeners.get('pagehide')?.();
+    assert.deepEqual(payloads.map(p => p.event_type), protocol === 'file:' ? [] : ['page_view', 'session_end']);
+    if (payloads.length) assert.equal(payloads[0].page_url, 'https://example.org/bento/');
+  }
+});

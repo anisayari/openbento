@@ -3,6 +3,8 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { Plus, Settings, Trash2, Upload, X, Code, User, Share2, BarChart3, CheckCircle, AlertCircle, Loader2, Database } from 'lucide-react';
 import type { SocialAccount, SocialPlatform, UserProfile, BlockData } from '../types';
 import { AVATAR_PLACEHOLDER } from '../constants';
+import { parseBentoJSON } from '../services/storageService';
+import { isPublicKey, projectRefFromUrl } from '../services/analytics';
 import ImageCropModal from './ImageCropModal';
 import { buildSocialUrl, getSocialPlatformOption, SOCIAL_PLATFORM_OPTIONS, formatFollowerCount } from '../socialPlatforms';
 
@@ -51,33 +53,51 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
   const [setupResult, setSetupResult] = useState<{ ok: boolean; message: string; logs?: string[] } | null>(null);
   const [savedConfig, setSavedConfig] = useState<{ projectUrl?: string; anonKey?: string } | null>(null);
 
-  // Load saved config on mount
+  // Opening the tab must never enable tracking or replace the active site's configuration.
   useEffect(() => {
-    if (isOpen && activeTab === 'analytics') {
-      fetch('/__openbento/config')
-        .then(r => r.json())
-        .then(data => {
-          if (data.ok && data.config) {
-            setSavedConfig(data.config);
-            setSupabaseProjectUrl(data.config.projectUrl || '');
-            setSupabaseAnonKey(data.config.anonKey || '');
-            // Also update profile analytics if not set
-            if (data.config.projectUrl && !profile.analytics?.supabaseUrl) {
-              setProfile({
-                ...profile,
-                analytics: {
-                  ...profile.analytics,
-                  enabled: true,
-                  supabaseUrl: data.config.projectUrl,
-                  anonKey: data.config.anonKey,
-                }
-              });
-            }
-          }
-        })
-        .catch(() => {});
-    }
+    setSupabaseDbPassword('');
+    if (!isOpen || activeTab !== 'analytics') return;
+    setSupabaseProjectUrl(profile.analytics?.supabaseUrl ?? '');
+    setSupabaseAnonKey(profile.analytics?.anonKey ?? '');
+    setSavedConfig(null);
+    setSetupResult(null);
+    if (!import.meta.env.DEV || profile.analytics?.supabaseUrl) return;
+    const controller = new AbortController();
+    fetch('/__openbento/config', { signal: controller.signal })
+      .then(r => r.json())
+      .then(data => {
+        if (controller.signal.aborted || !data.ok || !data.config) return;
+        setSupabaseProjectUrl(prev => prev || data.config.projectUrl);
+        setSupabaseAnonKey(prev => prev || data.config.anonKey);
+      })
+      .catch(() => {});
+    return () => controller.abort();
   }, [isOpen, activeTab]);
+
+  const saveConfig = async () => {
+    const projectRef = projectRefFromUrl(supabaseProjectUrl);
+    const anonKey = supabaseAnonKey.trim();
+    if (!projectRef || !isPublicKey(anonKey)) {
+      setSetupResult({ ok: false, message: 'Enter an HTTPS Supabase project URL and a publishable or legacy anon key.' });
+      return;
+    }
+    const projectUrl = `https://${projectRef}.supabase.co`;
+    try {
+      if (import.meta.env.DEV) {
+        const response = await fetch('/__openbento/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ projectUrl, anonKey }),
+        });
+        if (!response.ok || !(await response.json()).ok) throw new Error('Could not save local configuration.');
+      }
+      setSavedConfig({ projectUrl, anonKey });
+      setProfile(prev => ({ ...prev, analytics: { enabled: true, supabaseUrl: projectUrl, anonKey } }));
+      setSetupResult({ ok: true, message: 'Configuration applied.' });
+    } catch (error) {
+      setSetupResult({ ok: false, message: (error as Error).message });
+    }
+  };
 
   const handleSupabaseSetup = async () => {
     setSetupLoading(true);
@@ -205,13 +225,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const handleJsonSave = () => {
     try {
-      const parsed = JSON.parse(jsonText);
-
-      // Validate structure
-      if (!parsed.profile || !Array.isArray(parsed.blocks)) {
-        setJsonError('Invalid structure: must have "profile" and "blocks"');
-        return;
-      }
+      const parsed = parseBentoJSON(JSON.parse(jsonText));
 
       // Apply changes
       if (parsed.name && onBentoNameChange) {
@@ -766,12 +780,12 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                     <ol className="text-xs text-gray-600 space-y-1 list-decimal list-inside">
                       <li>Create a Supabase project at <a href="https://supabase.com" target="_blank" rel="noopener" className="text-violet-600 underline">supabase.com</a></li>
                       <li>Copy your Project URL (e.g., https://xxx.supabase.co)</li>
-                      <li>Copy your Database Password (from project creation)</li>
+                      {import.meta.env.DEV && <li>Enter the database password only when setting up the table.</li>}
                       <li>Copy your Publishable Key (Settings → API → anon public)</li>
-                      <li>Fill the form below and click "Setup Database"</li>
+                      <li>Save the configuration after setting up the database locally.</li>
                     </ol>
                     <p className="text-xs text-amber-600 mt-2">
-                      ⚠️ This setup only works in dev mode. Credentials are stored locally and never committed.
+                      Run database setup in development mode. Only the project URL and public key are included on the exported site.
                     </p>
                   </div>
 
@@ -790,7 +804,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                       />
                     </div>
 
-                    <div>
+                    {import.meta.env.DEV && <div>
                       <label className="block text-xs font-semibold text-gray-600 mb-1.5">
                         Database Password
                       </label>
@@ -802,7 +816,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                         className="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:ring-2 focus:ring-violet-500 focus:border-transparent focus:bg-white transition-all"
                       />
                       <p className="text-xs text-gray-400 mt-1">Used only for setup, not stored.</p>
-                    </div>
+                    </div>}
 
                     <div>
                       <label className="block text-xs font-semibold text-gray-600 mb-1.5">
@@ -821,29 +835,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                     {/* Save Config button */}
                     <button
                       type="button"
-                      onClick={() => {
-                        if (!supabaseProjectUrl || !supabaseAnonKey) return;
-                        fetch('/__openbento/config', {
-                          method: 'POST',
-                          headers: { 'Content-Type': 'application/json' },
-                          body: JSON.stringify({
-                            projectUrl: supabaseProjectUrl,
-                            anonKey: supabaseAnonKey,
-                            savedAt: new Date().toISOString()
-                          }),
-                        }).then(() => {
-                          setSavedConfig({ projectUrl: supabaseProjectUrl, anonKey: supabaseAnonKey });
-                          setProfile({
-                            ...profile,
-                            analytics: {
-                              enabled: true,
-                              supabaseUrl: supabaseProjectUrl,
-                              anonKey: supabaseAnonKey,
-                            }
-                          });
-                          setSetupResult({ ok: true, message: 'Config saved!' });
-                        });
-                      }}
+                      onClick={saveConfig}
                       disabled={!supabaseProjectUrl || !supabaseAnonKey}
                       className="w-full py-3 bg-gray-900 text-white rounded-xl font-bold hover:bg-black transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
                     >
@@ -851,11 +843,10 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                       Save Config
                     </button>
 
-                    {/* Setup Database button */}
-                    <button
+                    {import.meta.env.DEV && <button
                       type="button"
                       onClick={handleSupabaseSetup}
-                      disabled={setupLoading || !supabaseProjectUrl || !supabaseDbPassword}
+                      disabled={setupLoading || !supabaseProjectUrl || !supabaseDbPassword || !isPublicKey(supabaseAnonKey.trim())}
                       className="w-full py-2.5 bg-violet-100 text-violet-700 rounded-xl font-semibold hover:bg-violet-200 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 text-sm"
                     >
                       {setupLoading ? (
@@ -866,11 +857,10 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                       ) : (
                         <>
                           <Database size={16} />
-                          Setup Database (first time only)
+                          Set up or update database
                         </>
                       )}
-                    </button>
-                    <p className="text-xs text-gray-400 text-center">Only needed once to create the analytics table</p>
+                    </button>}
                   </div>
 
                   {/* Result */}
