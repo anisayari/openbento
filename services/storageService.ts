@@ -201,7 +201,7 @@ export const createBentoFromJSON = async (templatePath = `${import.meta.env.BASE
 };
 
 // Create a new bento with default data
-export const createBento = (name: string): SavedBento => {
+const newProject = (name: string): SavedBento => {
   const now = Date.now();
   const newBento: SavedBento = {
     id: generateId(),
@@ -238,7 +238,30 @@ export const createBento = (name: string): SavedBento => {
     }
   };
 
-  return saveAndActivate(newBento);
+  return newBento;
+};
+
+export const createBento = (name: string): SavedBento => saveAndActivate(newProject(name));
+
+const unchanged = (saved: SavedBento, expected: SavedBento): boolean =>
+  saved.name === expected.name && JSON.stringify(saved.data) === JSON.stringify(expected.data);
+
+// Never delete newer work based on an outdated dropdown. Replacing the last
+// project and deleting its predecessor must succeed or fail as one write.
+export const deleteBentoSnapshot = (expected: SavedBento): SavedBento[] | 'missing' | 'conflict' | 'error' => {
+  try {
+    const items = readBentos();
+    const current = items.find(item => item.id === expected.id);
+    if (!current) return 'missing';
+    if (!unchanged(current, expected)) return 'conflict';
+    const remaining = items.filter(item => item.id !== current.id);
+    if (!remaining.length) remaining.push(newProject('My Bento'));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(remaining));
+    if (getActiveBentoId() === current.id) setActiveBentoId(remaining[0].id);
+    return remaining;
+  } catch {
+    return 'error';
+  }
 };
 
 // Delete a bento
@@ -343,7 +366,7 @@ export const saveBentoEdits = (
     const bentos = readBentos();
     const index = bentos.findIndex(item => item.id === expected.id);
     const current = bentos[index];
-    if (!current || current.name !== expected.name || JSON.stringify(current.data) !== JSON.stringify(expected.data)) {
+    if (!current || !unchanged(current, expected)) {
       return 'conflict';
     }
     const updated = { ...current, updatedAt: Date.now(), name, data };
@@ -408,8 +431,10 @@ export const importBentoFromJSON = (json: unknown): SavedBento => {
   });
 };
 
-export const loadBentoFromFile = async (file: File): Promise<SavedBento> => {
+export const loadBentoFromFile = async (file: File, signal?: AbortSignal): Promise<SavedBento> => {
+  signal?.throwIfAborted();
   const text = await file.text();
+  signal?.throwIfAborted();
   let json: unknown;
   try {
     json = JSON.parse(text);

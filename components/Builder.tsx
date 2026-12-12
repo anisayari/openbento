@@ -7,6 +7,7 @@ import {
   findNextAvailablePosition, ensureBlocksHavePositions, resizeBlockAndResolve, reflowGrid, resolveOverlaps,
 } from '../services/grid';
 import GridGaps from './GridGaps';
+import { applyMediaPatch } from '../services/editorChanges';
 import EditorSidebar from './EditorSidebar';
 import ProfileDropdown from './ProfileDropdown';
 import ImageCropModal from './ImageCropModal';
@@ -117,10 +118,23 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
   const nameInputRef = useRef<HTMLInputElement>(null);
   const bioInputRef = useRef<HTMLTextAreaElement>(null);
 
+  const pendingImport = useRef<AbortController | null>(null);
+  const avatarReader = useRef<FileReader | null>(null);
+  React.useLayoutEffect(() => () => {
+    pendingImport.current?.abort();
+  }, [activeBento, profile, blocks]);
+  React.useLayoutEffect(() => () => {
+    const old = avatarReader.current;
+    avatarReader.current = null;
+    old?.abort();
+  }, [activeBento?.id]);
+
   const handleBentoChange = useCallback((bento: SavedBento) => {
     const { gridVersion: version = GRID_VERSION, blocks } = bento.data;
     const migrated = version < GRID_VERSION ? migrateBlocksToNewGrid(blocks) : blocks;
     pendingCell.current = null;
+    setShowAvatarCropModal(false);
+    setPendingAvatarSrc(null);
     setExtraRows(0);
     setIsSidebarOpen(false);
     setEditingField(null);
@@ -277,29 +291,39 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    try {
-      handleBentoChange(await loadBentoFromFile(file));
-    } catch (err) {
-      alert(err instanceof Error ? err.message : 'Failed to import bento.');
-    }
-
-    // Reset file input
     e.target.value = '';
+    pendingImport.current?.abort();
+    const request = new AbortController();
+    pendingImport.current = request;
+    try {
+      const loaded = await loadBentoFromFile(file, request.signal);
+      if (!request.signal.aborted) handleBentoChange(loaded);
+    } catch (err) {
+      if (!request.signal.aborted) alert(err instanceof Error ? err.message : 'Failed to import bento.');
+    } finally {
+      if (pendingImport.current === request) pendingImport.current = null;
+    }
   };
 
-  // Inline avatar upload - opens crop modal
   const handleAvatarUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-
+    e.target.value = '';
+    avatarReader.current?.abort();
     const reader = new FileReader();
-    reader.onload = (event) => {
-      const dataUrl = event.target?.result as string;
-      setPendingAvatarSrc(dataUrl);
+    avatarReader.current = reader;
+    reader.onload = () => {
+      if (avatarReader.current !== reader || typeof reader.result !== 'string') return;
+      avatarReader.current = null;
+      setPendingAvatarSrc(reader.result);
       setShowAvatarCropModal(true);
     };
+    reader.onerror = () => {
+      if (avatarReader.current !== reader) return;
+      avatarReader.current = null;
+      alert('Could not read the profile photo. Please try again.');
+    };
     reader.readAsDataURL(file);
-    e.target.value = '';
   };
 
   // Get avatar container classes based on style
@@ -1171,6 +1195,11 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
 
       {/* 2. SIDEBAR EDITOR */}
       <EditorSidebar
+         key={activeBento?.id}
+         onMediaReady={(original, patch) => {
+           if (lastSaved.current?.id !== activeBento?.id) return;
+           setBlocks(current => applyMediaPatch(current, original, patch));
+         }}
          isOpen={isSidebarOpen}
          profile={profile}
          addBlock={addBlock}

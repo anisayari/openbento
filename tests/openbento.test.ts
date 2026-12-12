@@ -8,12 +8,13 @@ import { BlockType, type SiteData } from '../types';
 import {
   byPosition, ensureBlocksHavePositions, getOccupiedCells, migrateBlocksToNewGrid, reflowGrid, resolveOverlaps,
 } from '../services/grid';
+import { applyMediaPatch, changeChannel } from '../services/editorChanges';
 import { avatarSource, AVATAR_PLACEHOLDER } from '../constants';
 import { isPublicKey, projectRefFromUrl } from '../services/analytics';
 import { analyticsQuery, EVENT_LIMIT, parseAnalyticsRows } from '../services/analyticsQuery';
 import { buildSiteArchive, generatePreviewSrcDoc } from '../services/exportService';
 import {
-  createBento, exportBentoToJSON, getActiveBentoId, getAllBentos, getBento,
+  createBento, deleteBentoSnapshot, loadBentoFromFile, exportBentoToJSON, getActiveBentoId, getAllBentos, getBento,
   importBentoFromJSON, initializeApp, parseBentoJSON, updateBentoData, saveBentoEdits, deleteBento,
 } from '../services/storageService';
 
@@ -272,4 +273,93 @@ test('tracking deduplicates session end and skips offline files, even without st
     assert.deepEqual(payloads.map(p => p.event_type), protocol === 'file:' ? [] : ['page_view', 'session_end']);
     if (payloads.length) assert.equal(payloads[0].page_url, 'https://example.org/bento/');
   }
+});
+
+test('late media reads preserve newer text, geometry, image choices and other blocks', () => {
+  const block = example().blocks[0];
+  const other = { ...block, id: 'other' };
+  const current = { ...block, title: 'Edited title', gridRow: 8 };
+  const updated = applyMediaPatch([other, current], block, { imageUrl: 'new.png' });
+  assert.equal(updated[0], other);
+  assert.deepEqual(updated[1], { ...current, imageUrl: 'new.png' });
+  assert.equal(applyMediaPatch(updated, block, { imageUrl: 'older.png' }), updated);
+  assert.deepEqual(applyMediaPatch([other], block, { imageUrl: 'late.png' }), [other]);
+  const feed = { ...block, type: BlockType.SOCIAL, channelId: 'original', title: 'Channel' };
+  const newChannel = [{ ...feed, channelId: 'other' }];
+  assert.equal(applyMediaPatch(newChannel, feed, { youtubeVideoId: 'old' }), newChannel);
+  assert.deepEqual(applyMediaPatch([{ ...feed, title: 'Custom' }], feed, { title: 'Fetched', youtubeVideoId: 'clip' }),
+    [{ ...feed, title: 'Custom', youtubeVideoId: 'clip' }]);
+});
+
+test('deleting from a stale dropdown cannot erase changes made in another tab', t => {
+  mockStorage();
+  t.mock.method(Date, 'now', () => 123456);
+  const old = createBento('Original');
+  const updated = saveBentoEdits(old, example(), old.name);
+  assert.equal(deleteBentoSnapshot(old), 'conflict');
+  assert.deepEqual(getBento(old.id), updated);
+  assert.equal(getActiveBentoId(), old.id);
+  if (typeof updated === 'string') throw new Error('Expected successful edit');
+  const others = deleteBentoSnapshot(updated);
+  assert.equal(others.length, 1);
+  if (typeof others === 'string') throw new Error('Expected a replacement');
+  assert.notEqual(others[0].id, old.id);
+  assert.equal(getActiveBentoId(), others[0].id);
+  assert.equal(deleteBentoSnapshot(updated), 'missing');
+  assert.deepEqual(getAllBentos(), others);
+});
+
+test('replacing the last bento during deletion is a single all-or-nothing collection write', () => {
+  const storage = mockStorage();
+  const original = createBento('Original');
+  const previous = getBento(original.id);
+  const set = storage.setItem;
+  let writes = 0;
+  storage.setItem = (key, value) => {
+    if (key === 'openbento_bentos') {
+      writes++;
+      const entries = JSON.parse(value);
+      assert.equal(entries.length, 1);
+      assert.notEqual(entries[0].id, original.id);
+      throw new Error('No more storage');
+    }
+    set(key, value);
+  };
+  assert.equal(deleteBentoSnapshot(original), 'error');
+  assert.equal(writes, 1);
+  assert.equal(getActiveBentoId(), original.id);
+  assert.deepEqual(getAllBentos(), [previous]);
+});
+
+test('an aborted file import never creates a project or changes the active ID', async () => {
+  mockStorage();
+  const original = createBento('Original');
+  const request = new AbortController();
+  const file = { text: async () => {
+    request.abort();
+    return JSON.stringify(example());
+  } } as File;
+  await assert.rejects(loadBentoFromFile(file, request.signal), { name: 'AbortError' });
+  assert.equal(getAllBentos().length, 1);
+  assert.equal(getActiveBentoId(), original.id);
+});
+
+test('changing a channel removes only the former feed details and keeps custom text', () => {
+  const old = {
+    ...example().blocks[0], type: BlockType.SOCIAL, channelId: 'old', channelTitle: 'Channel',
+    youtubeVideoId: 'video', youtubeVideos: [{ id: 'video', title: 'Latest', thumbnail: 'photo' }],
+    title: 'Channel', content: 'https://www.youtube.com/watch?v=video', subtext: 'Latest',
+  };
+  assert.equal(changeChannel(old, 'old'), old);
+  const cleared = changeChannel(old, '');
+  assert.equal(cleared.channelId, '');
+  assert.equal(cleared.youtubeVideos, undefined);
+  assert.equal(cleared.youtubeVideoId, undefined);
+  assert.equal(cleared.title, 'YouTube');
+  assert.equal(cleared.content, '');
+  assert.equal(cleared.subtext, '');
+  const custom = changeChannel({ ...old, title: 'My title', subtext: 'Description', content: 'My URL' }, 'other');
+  assert.equal(custom.title, 'My title');
+  assert.equal(custom.subtext, 'Description');
+  assert.equal(custom.content, 'My URL');
 });

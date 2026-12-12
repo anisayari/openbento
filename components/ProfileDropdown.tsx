@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { SavedBento } from '../types';
-import { getAllBentos, createBento, deleteBento, setActiveBentoId } from '../services/storageService';
+import { getAllBentos, createBento, deleteBentoSnapshot } from '../services/storageService';
 import { ChevronDown, Plus, FolderOpen, Check, Trash2 } from 'lucide-react';
 
 interface ProfileDropdownProps {
@@ -116,7 +116,14 @@ const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
   };
 
   const select = (bento: SavedBento) => {
-    if (bento.id !== activeBentoId) onBentoChange(bento);
+    const current = readBentos();
+    const selected = current?.find(item => item.id === bento.id);
+    if (!selected) {
+      setBentos(current);
+      setError('This bento is no longer available.');
+      return;
+    }
+    onBentoChange(selected);
     close();
   };
 
@@ -137,36 +144,15 @@ const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
 
   const handleDelete = (bento: SavedBento) => {
     if (!window.confirm(`Delete "${bento.name}"? This cannot be undone.`)) return;
-    const current = readBentos();
-    if (!current?.some(item => item.id === bento.id)) {
-      setBentos(current);
-      setError('This bento is no longer available.');
+    const remaining = deleteBentoSnapshot(bento);
+    if (typeof remaining === 'string') {
+      setBentos(readBentos());
+      setError({
+        missing: 'This bento is no longer available.',
+        conflict: 'This bento changed in another tab. Open it to review the latest version before deleting.',
+        error: 'Couldn’t delete this bento. Check your browser storage and try again.',
+      }[remaining]);
       return;
-    }
-    let remaining = current.filter(item => item.id !== bento.id);
-    // Persist a replacement before removing the last project. A full storage
-    // quota must leave the original available, even after confirmation.
-    let replacement: SavedBento | undefined;
-    let deleted = false;
-    try {
-      if (!remaining.length) {
-        replacement = createBento('My Bento');
-        remaining.push(replacement);
-      }
-      deleted = deleteBento(bento.id);
-    } catch {
-      // Reconcile partial storage writes below as well as a failed creation.
-    }
-    if (!deleted) {
-      // Removing the active-ID key can fail after the list was already saved.
-      const saved = readBentos();
-      if (!saved?.length || saved.some(item => item.id === bento.id)) {
-        if (replacement) setActiveBentoId(activeBentoId);
-        setBentos(saved);
-        setError('Couldn’t delete this bento. Check your browser storage and try again.');
-        return;
-      }
-      remaining = saved;
     }
     setError('');
     setBentos(remaining);

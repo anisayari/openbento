@@ -1,5 +1,6 @@
 import React, { useEffect, useState, useRef, useCallback } from 'react';
 import { BlockData, BlockType } from '../types';
+import { readChannelFeed } from '../services/editorChanges';
 import { Youtube, MoveVertical, Play, Loader2, Pencil, Move, Check, X, Trash2 } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { getSocialPlatformOption, inferSocialPlatformFromUrl } from '../socialPlatforms';
@@ -270,43 +271,24 @@ const Block: React.FC<BlockProps> = ({
   }, [isEditingTitle, isEditingSubtext]);
 
   useEffect(() => {
-    if (block.type === BlockType.SOCIAL && block.channelId && (!block.youtubeVideos || block.youtubeVideos.length === 0)) {
-        let isMounted = true;
-        const fetchFeed = async () => {
-            setIsLoading(true);
-            try {
-                const rssUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${block.channelId}`;
-                const proxyUrl = `https://api.allorigins.win/raw?url=${encodeURIComponent(rssUrl)}`;
-                const response = await fetch(proxyUrl);
-                if (response.ok && isMounted) {
-                    const text = await response.text();
-                    const parser = new DOMParser();
-                    const xmlDoc = parser.parseFromString(text, "text/xml");
-                    const entries = Array.from(xmlDoc.querySelectorAll("entry"));
-                    const vids = entries.slice(0, 4).map(entry => {
-                        const vidId = entry.getElementsByTagName("yt:videoId")[0]?.textContent || "";
-                        const vidTitle = entry.getElementsByTagName("title")[0]?.textContent || "";
-                        return {
-                            id: vidId,
-                            title: vidTitle,
-                            thumbnail: `https://img.youtube.com/vi/${vidId}/mqdefault.jpg`
-                        };
-                    });
-                    if (vids.length > 0) setFetchedVideos(vids);
-                }
-            } catch (e) {
-                console.warn("Auto-fetch warning:", e);
-            } finally {
-                if(isMounted) setIsLoading(false);
-            }
-        };
-        fetchFeed();
-        return () => { isMounted = false; };
-    } else {
-        setFetchedVideos(block.youtubeVideos || []);
-    }
-  }, [block.channelId, block.youtubeVideos, block.type]);
-
+    setFetchedVideos(block.youtubeVideos || []);
+    setIsLoading(false);
+    // The editor has an explicit refresh action. Do not query a feed on each
+    // keystroke or update a different channel after a delayed response.
+    if (isSelected || block.type !== BlockType.SOCIAL || !isValidYouTubeChannelId(block.channelId) ||
+        block.youtubeVideos?.length) return;
+    const controller = new AbortController();
+    setIsLoading(true);
+    readChannelFeed(block.channelId!, controller.signal)
+      .then(({ videos }) => {
+        if (!controller.signal.aborted) setFetchedVideos(videos);
+      })
+      .catch(() => { /* Keep the channel link available offline. */ })
+      .finally(() => {
+        if (!controller.signal.aborted) setIsLoading(false);
+      });
+    return () => controller.abort();
+  }, [block.channelId, block.youtubeVideos, block.type, isSelected]);
 
   const colClass = block.colSpan === 3 ? 'md:col-span-3 lg:col-span-3' : block.colSpan === 2 ? 'md:col-span-2 lg:col-span-2' : 'md:col-span-1 lg:col-span-1';
   const rowClass = block.rowSpan === 2 ? 'md:row-span-2' : 'md:row-span-1';

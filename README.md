@@ -76,6 +76,10 @@ Open **Edit** to add content or select an existing block. On a keyboard, use Ent
 
 Use **Export as JSON** to back up an editable project. Importing the file creates a separate bento with fresh IDs and restores profile styling, links, background settings and block positions. Keep the backup private. If saving fails, download the current JSON before closing the tab. Free some space or restore browser storage access, then choose **Retry save**. If another tab changed or removed the saved project, **Save as copy** keeps your edits in a separate bento. A copy has a new site ID. Concurrent writes to browser storage are not transactional, so use one tab at a time for editing.
 
+Opening a project from **My Bentos** reloads its latest saved version. If the project changed while the menu was open, deletion stops so you can review it first. Switching projects or editing the current one while a JSON file is being read cancels that import. Select the file again when you are ready.
+
+In a social block, select **YouTube**, enter your channel ID (24 characters starting with `UC`) and use **Fetch latest videos**. Changing the ID removes videos cached for the previous channel. Closing the editor cancels a pending refresh or image read. Delayed results cannot replace a newer title or another project's blocks.
+
 Use **Deploy** to download a public site. Choose the target, unzip the archive and follow its `DEPLOY.md`. The archive contains only the generated site and deployment files. Uploaded images travel with the page. External image URLs, social icons, maps and fresh YouTube data still require a connection. Local previews and pages opened directly from disk do not send analytics events.
 
 See [Analytics](ANALYTICS.md) for the optional local setup and dashboard.

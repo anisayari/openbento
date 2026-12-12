@@ -1,6 +1,8 @@
 import React, { useLayoutEffect, useRef, useState } from 'react';
 import { BlockData, BlockType, SocialPlatform, UserProfile } from '../types';
 import { BASE_COLORS } from '../constants';
+import { changeChannel, readChannelFeed, type MediaPatch } from '../services/editorChanges';
+import { isValidYouTubeChannelId } from '../utils/security';
 import { X, Link, MapPin, Image as ImageIcon, Type, Github, Upload, Trash2, Type as TypeIcon, MoveVertical, Youtube, ExternalLink, RefreshCw, Loader2, Grid3X3, Square, List, Palette, CheckCircle2 } from 'lucide-react';
 import {
   buildSocialUrl,
@@ -17,6 +19,7 @@ interface EditorSidebarProps {
   addBlock: (type: BlockType) => void;
   editingBlock: BlockData | null;
   updateBlock: (b: BlockData) => void;
+  onMediaReady: (original: BlockData, patch: MediaPatch) => void;
   onDelete: (id: string) => void;
   closeEdit: () => void;
   isOpen: boolean;
@@ -27,12 +30,16 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
   addBlock,
   editingBlock,
   updateBlock,
+  onMediaReady,
   onDelete,
   closeEdit,
   isOpen,
 }) => {
   const [isFetching, setIsFetching] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
+  const imageReader = useRef<FileReader | null>(null);
+  const feedRequest = useRef<AbortController | null>(null);
+  const [imageError, setImageError] = useState(false);
   const drawer = useRef<HTMLElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
   const scrollArea = useRef<HTMLDivElement>(null);
@@ -91,18 +98,46 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
     closeButton.current?.focus({ preventScroll: true });
   }, [isOpen, editingBlock?.id]);
 
+  useLayoutEffect(() => {
+    setImageError(false);
+    return () => {
+      const reader = imageReader.current;
+      imageReader.current = null;
+      reader?.abort();
+    };
+  }, [editingBlock?.id, editingBlock?.type, isOpen]);
+
+  useLayoutEffect(() => {
+    setIsFetching(false);
+    setFetchError(null);
+    return () => {
+      feedRequest.current?.abort();
+      feedRequest.current = null;
+    };
+  }, [editingBlock?.id, editingBlock?.type, editingBlock?.channelId, isOpen]);
+
   const handleBlockImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (file && editingBlock) {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        updateBlock({ ...editingBlock, imageUrl: reader.result as string });
-      };
-      reader.readAsDataURL(file);
-    }
+    if (!file || !editingBlock) return;
+    e.target.value = '';
+    imageReader.current?.abort();
+    const reader = new FileReader();
+    imageReader.current = reader;
+    setImageError(false);
+    reader.onerror = () => {
+      if (imageReader.current !== reader) return;
+      imageReader.current = null;
+      setImageError(true);
+    };
+    reader.onload = () => {
+      if (imageReader.current !== reader || typeof reader.result !== 'string') return;
+      imageReader.current = null;
+      onMediaReady(editingBlock, { imageUrl: reader.result });
+    };
+    reader.readAsDataURL(file);
   };
 
-  const isYouTubeActive = editingBlock?.type === BlockType.SOCIAL && !!(editingBlock.channelId && editingBlock.channelId.length > 0);
+  const isYouTubeActive = editingBlock?.type === BlockType.SOCIAL && typeof editingBlock.channelId === 'string';
 
   const resolvedSocialPlatform: SocialPlatform | undefined =
     editingBlock?.type === BlockType.SOCIAL
@@ -118,58 +153,41 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
   const resolvedSocialUrl = buildSocialUrl(resolvedSocialPlatform, resolvedSocialHandle);
 
   const fetchLatestFromRSS = async () => {
-      const cId = editingBlock?.channelId;
-      if (!cId) return;
-
-      setIsFetching(true);
-      setFetchError(null);
-
-      try {
-          const rssUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${cId}`;
-          const proxyUrl = `https://api.allorigins.win/raw?url=${encodeURIComponent(rssUrl)}`;
-          
-          const response = await fetch(proxyUrl);
-          if (!response.ok) throw new Error("Network error");
-          
-          const text = await response.text();
-          const parser = new DOMParser();
-          const xmlDoc = parser.parseFromString(text, "text/xml");
-          
-          const entries = Array.from(xmlDoc.querySelectorAll("entry"));
-          const authorName = xmlDoc.querySelector("author > name")?.textContent;
-
-          if (entries.length > 0 && editingBlock) {
-              const videos = entries.slice(0, 4).map(entry => {
-                  const vidId = entry.getElementsByTagName("yt:videoId")[0]?.textContent || "";
-                  const vidTitle = entry.getElementsByTagName("title")[0]?.textContent || "";
-                  return {
-                      id: vidId,
-                      title: vidTitle,
-                      thumbnail: `https://img.youtube.com/vi/${vidId}/mqdefault.jpg`
-                  };
-              });
-
-              const latestVideo = videos[0];
-              
-              updateBlock({
-                  ...editingBlock,
-                  youtubeVideoId: latestVideo.id,
-                  youtubeVideos: videos,
-                  content: `https://www.youtube.com/watch?v=${latestVideo.id}`,
-                  title: authorName || editingBlock.title, 
-                  subtext: latestVideo.title,
-                  channelTitle: authorName || ''
-              });
-
-          } else {
-              setFetchError("No videos found.");
-          }
-      } catch (error) {
-          console.error(error);
-          setFetchError("Failed to fetch. Check ID.");
-      } finally {
-          setIsFetching(false);
+    const channelId = editingBlock?.channelId;
+    if (!channelId) return;
+    if (!isValidYouTubeChannelId(channelId)) {
+      setFetchError('Use the 24-character channel ID starting with UC.');
+      return;
+    }
+    feedRequest.current?.abort();
+    const controller = new AbortController();
+    feedRequest.current = controller;
+    setIsFetching(true);
+    setFetchError(null);
+    try {
+      const { author, videos } = await readChannelFeed(channelId, controller.signal);
+      if (controller.signal.aborted) return;
+      const latest = videos[0];
+      if (!latest) {
+        setFetchError('No videos found.');
+        return;
       }
+      onMediaReady(editingBlock, {
+        youtubeVideoId: latest.id,
+        youtubeVideos: videos,
+        content: `https://www.youtube.com/watch?v=${latest.id}`,
+        title: author || editingBlock.title,
+        subtext: latest.title,
+        channelTitle: author || '',
+      });
+    } catch {
+      if (!controller.signal.aborted) setFetchError('Failed to fetch. Check ID.');
+    } finally {
+      if (feedRequest.current === controller) {
+        feedRequest.current = null;
+        setIsFetching(false);
+      }
+    }
   };
 
   const autoFillSocialText = (
@@ -479,7 +497,7 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
 	                          updateBlock({
 	                            ...editingBlock,
 	                            socialPlatform: 'youtube',
-	                            channelId: editingBlock.channelId || 'UCRlsJWh1XwmNGxZPFgJ0Zlw',
+	                            channelId: editingBlock.channelId ?? '',
 	                            youtubeMode: editingBlock.youtubeMode || 'single',
 	                          })
 	                        }
@@ -591,7 +609,7 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
                                     type="text" 
                                     className="w-full min-w-0 text-base bg-white border border-gray-200 rounded-xl p-3 focus:ring-2 focus:ring-red-500/20 focus:outline-none md:text-sm placeholder-gray-400 font-mono"
                                     value={editingBlock.channelId || ''}
-                                    onChange={(e) => updateBlock({...editingBlock, channelId: e.target.value})}
+                                    onChange={(e) => updateBlock(changeChannel(editingBlock, e.target.value.trim()))}
                                     placeholder="UC..."
                                 />
                                 <button type="button" aria-label="Fetch latest videos" aria-busy={isFetching}
@@ -646,6 +664,7 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
                                         <Upload size={20} />
                                         <span className="text-xs">Choose an image</span>
                                     </div>
+                                    {imageError && <p role="alert" className="mt-2 text-sm text-red-700">Could not read the image. Choose a file to retry.</p>}
                                     {editingBlock.imageUrl && (
                                         <div role="status" className="mt-2 text-[10px] text-green-600 font-medium text-center">Image Selected</div>
                                     )}
