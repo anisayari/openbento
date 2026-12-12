@@ -203,23 +203,12 @@ const simpleSupabaseSetupPlugin = (): Plugin => {
             const dbHost = `db.${projectRef}.supabase.co`;
             const logs: string[] = [];
 
-            // Reuse the CLI schema, then add only the insert policy required by the direct REST exporter.
-            const migration = (file: string) => fs.readFileSync(path.join(server.config.root, 'supabase/migrations', file), 'utf8');
-            const migrationSql = `
-              ${migration('20251230170000_openbento_analytics.sql')}
-              ${migration('20261212000000_openbento_session_events.sql')}
-
-              DO $$ BEGIN
-                IF NOT EXISTS (
-                  SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'openbento_analytics_events' AND policyname = 'Allow public inserts'
-                ) THEN
-                  CREATE POLICY "Allow public inserts" ON public.openbento_analytics_events FOR INSERT TO anon WITH CHECK (true);
-                END IF;
-              END $$;
-
-              -- Note: No SELECT policy for anon users = more secure
-              -- Only service_role key can read analytics data
-            `;
+            // Only explicit setup for static exports enables direct REST inserts.
+            const migrationSql = [
+              'migrations/20251230170000_openbento_analytics.sql',
+              'migrations/20261212000000_openbento_session_events.sql',
+              'analytics-exports.sql',
+            ].map(file => fs.readFileSync(path.join(server.config.root, 'supabase', file), 'utf8')).join('\n');
 
             try {
               logs.push('Connecting to database...');
