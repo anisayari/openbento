@@ -1,0 +1,31 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@layer components {
+  .builder-tool {
+    @apply flex min-h-10 min-w-9 shrink-0 items-center justify-center gap-2 rounded-lg border border-gray-200 bg-white px-2 py-2 text-xs font-semibold text-gray-800 shadow-sm transition-colors hover:bg-gray-100 disabled:cursor-not-allowed disabled:opacity-50 sm:px-3;
+  }
+}
+
+@media (width < 768px) {
+  /* Desktop coordinates also set an explicit row. Clear both axes together. */
+  .editor-grid > [data-block-id] {
+    grid-column: 1 / -1 !important;
+    grid-row: auto !important;
+    height: clamp(11rem, 55vw, 15rem);
+  }
+}
+
+.editor-grid > * {
+  scroll-margin-block: 9rem 4rem;
+}

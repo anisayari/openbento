@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 import { BlockData, BlockType, SocialPlatform, UserProfile } from '../types';
 import { BASE_COLORS } from '../constants';
 import { X, Link, MapPin, Image as ImageIcon, Type, Github, Upload, Trash2, Type as TypeIcon, MoveVertical, Youtube, ExternalLink, RefreshCw, Loader2, Grid3X3, Square, List, Palette, CheckCircle2 } from 'lucide-react';
@@ -33,6 +33,63 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
 }) => {
   const [isFetching, setIsFetching] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
+  const drawer = useRef<HTMLElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const scrollArea = useRef<HTMLDivElement>(null);
+  const opener = useRef<HTMLElement | null>(null);
+
+  useLayoutEffect(() => {
+    const panel = drawer.current;
+    if (!isOpen || !panel) return;
+    const toggle = document.getElementById('toggle-editor');
+    const toolbar = toggle?.closest('nav');
+    const active = document.activeElement;
+    opener.current = active instanceof HTMLElement && active !== document.body && !panel.contains(active)
+      ? active : toggle;
+
+    // The toolbar wraps on small screens. Keep it usable when the soft keyboard opens.
+    const viewport = window.visualViewport;
+    const fit = () => {
+      const offset = viewport?.offsetTop ?? 0;
+      const top = Math.max(offset, Math.ceil(toolbar?.getBoundingClientRect().bottom ?? 72));
+      panel.style.top = `${top}px`;
+      panel.style.height = `${Math.max(0, offset + (viewport?.height ?? window.innerHeight) - top)}px`;
+    };
+    fit();
+    const observer = toolbar && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(fit) : null;
+    if (toolbar) observer?.observe(toolbar);
+    window.addEventListener('resize', fit);
+    viewport?.addEventListener('resize', fit);
+    viewport?.addEventListener('scroll', fit);
+
+    // On phones the canvas is covered, but the action bar and save alert remain interactive.
+    const skipCoveredCanvas = (event: FocusEvent) => {
+      const target = event.target;
+      if (window.innerWidth >= 768 || !(target instanceof HTMLElement) || panel.contains(target)
+        || toolbar?.contains(target) || target.closest('dialog, [role="dialog"], [role="alert"]')) return;
+      if (toolbar?.parentElement?.contains(target)) closeButton.current?.focus({ preventScroll: true });
+    };
+    document.addEventListener('focusin', skipCoveredCanvas);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', fit);
+      viewport?.removeEventListener('resize', fit);
+      viewport?.removeEventListener('scroll', fit);
+      document.removeEventListener('focusin', skipCoveredCanvas);
+      const current = document.activeElement;
+      if (current === document.body || panel.contains(current)) {
+        const trigger = opener.current;
+        if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+        if (document.activeElement !== trigger) toggle?.focus({ preventScroll: true });
+      }
+    };
+  }, [isOpen]);
+
+  useLayoutEffect(() => {
+    if (!isOpen) return;
+    if (scrollArea.current) scrollArea.current.scrollTop = 0;
+    closeButton.current?.focus({ preventScroll: true });
+  }, [isOpen, editingBlock?.id]);
 
   const handleBlockImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -230,24 +287,45 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
       return editingBlock.color === c.bg;
   };
 
-	  return (
-	    <div 
-	        className={`fixed right-0 top-0 h-screen w-full md:w-[400px] bg-white z-50 shadow-xl transform transition-transform duration-500 ease-[cubic-bezier(0.25,1,0.5,1)] flex flex-col border-l border-gray-200
-	        ${isOpen ? 'translate-x-0' : 'translate-x-full'}`}
-	    >
-      
-      {/* Header */}
-		      <div className="px-5 py-4 border-b border-gray-100 flex justify-between items-center bg-white sticky top-0 z-20">
-		        <div>
-		          <h2 className="font-bold text-sm text-gray-900 tracking-tight">
-		            {editingBlock ? 'Edit Block' : 'Edit'}
-		          </h2>
-		          <p className="text-[10px] text-gray-400 mt-0.5">{editingBlock ? 'Customize your block' : 'Build your layout'}</p>
-		        </div>
-		        <button onClick={closeEdit} className="p-2 hover:bg-gray-100 rounded-xl transition-colors text-gray-400 hover:text-gray-600"><X size={18} /></button>
-		      </div>
-	
-	      <div className="flex-1 overflow-y-auto p-5 space-y-7 no-scrollbar pb-20">
+  return (
+    <aside
+      ref={drawer}
+      id="block-editor"
+      aria-labelledby="block-editor-title"
+      hidden={!isOpen}
+      inert={!isOpen}
+      className={`fixed right-0 top-0 z-30 w-full max-w-full flex-col border-l border-gray-200 bg-white shadow-xl md:w-[400px]
+        [&_button:focus-visible]:outline [&_button:focus-visible]:outline-2 [&_button:focus-visible]:outline-offset-2 [&_button:focus-visible]:outline-violet-600
+        ${isOpen ? 'flex' : 'hidden'}`}
+      onKeyDown={event => {
+        if (event.key === 'Escape' && !event.nativeEvent.isComposing && !event.defaultPrevented) {
+          event.preventDefault();
+          event.stopPropagation();
+          closeEdit();
+        } else if (event.key === 'Tab' && event.shiftKey && event.target === closeButton.current && window.innerWidth < 768) {
+          const toggle = document.getElementById('toggle-editor');
+          if (toggle) {
+            event.preventDefault();
+            toggle.focus({ preventScroll: true });
+          }
+        }
+      }}
+    >
+      <div className="flex shrink-0 items-center justify-between border-b border-gray-100 bg-white px-4 py-2 md:px-5 md:py-4">
+        <div>
+          <h2 id="block-editor-title" className="font-bold text-sm text-gray-900 tracking-tight">
+            {editingBlock ? 'Edit Block' : 'Edit'}
+          </h2>
+          <p className="mt-0.5 text-xs text-gray-600 md:text-[10px]">{editingBlock ? 'Customize your block' : 'Build your layout'}</p>
+        </div>
+        <button ref={closeButton} type="button" aria-label="Close editor" onClick={closeEdit}
+          className="grid h-11 w-11 place-items-center rounded-xl text-gray-600 transition-colors hover:bg-gray-100 md:h-9 md:w-9">
+          <X size={18} aria-hidden="true" />
+        </button>
+      </div>
+
+      <div ref={scrollArea}
+        className="min-h-0 flex-1 space-y-7 overflow-y-auto overscroll-contain scroll-pb-24 px-4 pt-4 pb-[calc(6rem+env(safe-area-inset-bottom))] md:px-5 md:pt-5 [overflow-wrap:anywhere]">
         
         {/* EDITING A SPECIFIC BLOCK */}
         {editingBlock ? (
@@ -259,10 +337,10 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
                 {/* 1. Title (Not for spacers or social icons) */}
                 {editingBlock.type !== BlockType.SPACER && editingBlock.type !== BlockType.SOCIAL_ICON && (
                   <div>
-                      <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1.5">Title</label>
-                      <input
+                      <label htmlFor="block-title" className="block text-xs md:text-[10px] font-bold text-gray-600 uppercase tracking-wider mb-1.5">Title</label>
+                      <input id="block-title"
                           type="text"
-                          className="w-full bg-gray-50 border border-gray-200 rounded-lg p-2.5 text-sm focus:ring-2 focus:ring-black/5 focus:border-black focus:outline-none transition-all font-medium"
+                          className="w-full min-w-0 text-base bg-gray-50 border border-gray-200 rounded-lg p-2.5 md:text-sm focus:ring-2 focus:ring-black/5 focus:border-black focus:outline-none transition-all font-medium"
                           value={editingBlock.title || ''}
                           onChange={(e) => updateBlock({...editingBlock, title: e.target.value})}
                           placeholder="Label your block"
@@ -274,8 +352,8 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
                 {editingBlock.type === BlockType.SOCIAL_ICON && (
                   <div className="space-y-3">
                     <div>
-                      <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1.5">Platform</label>
-                      <div className="grid grid-cols-4 gap-1.5 max-h-40 overflow-y-auto">
+                      <p id="block-icon-platform" className="block text-xs md:text-[10px] font-bold text-gray-600 uppercase tracking-wider mb-1.5">Platform</p>
+                      <div role="group" aria-labelledby="block-icon-platform" className="grid grid-cols-3 gap-1.5 max-h-48 overflow-y-auto overscroll-contain p-1 sm:grid-cols-4 md:max-h-40">
                         {SOCIAL_PLATFORM_OPTIONS.map((platform) => {
                           const active = platform.id === editingBlock.socialPlatform;
                           const BrandIcon = platform.brandIcon;
@@ -285,7 +363,8 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
                               key={platform.id}
                               type="button"
                               onClick={() => updateBlock({ ...editingBlock, socialPlatform: platform.id })}
-                              className={`p-1.5 rounded-lg border transition-all flex flex-col items-center gap-0.5 ${active ? 'bg-violet-600 text-white border-violet-600 shadow-sm' : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'}`}
+                              aria-pressed={active}
+                              className={`min-w-0 min-h-11 p-1.5 rounded-lg border transition-all flex flex-col items-center gap-0.5 ${active ? 'bg-violet-600 text-white border-violet-600 shadow-sm' : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'}`}
                               title={platform.label}
                             >
                               {BrandIcon ? (
@@ -293,7 +372,7 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
                               ) : (
                                 <FallbackIcon size={14} className={active ? 'text-white' : 'text-gray-500'} />
                               )}
-                              <span className="text-[8px] font-medium leading-tight truncate w-full text-center">{platform.label}</span>
+                              <span className="text-[11px] md:text-[10px] font-medium leading-tight truncate w-full text-center">{platform.label}</span>
                             </button>
                           );
                         })}
@@ -301,12 +380,12 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
                     </div>
 
                     <div>
-                      <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">
+                      <label htmlFor="block-icon-handle" className="block text-xs md:text-[10px] font-bold text-gray-600 uppercase tracking-wider mb-1">
                         {getSocialPlatformOption(editingBlock.socialPlatform)?.kind === 'url' ? 'URL' : 'Handle'}
                       </label>
-                      <input
+                      <input id="block-icon-handle"
                         type="text"
-                        className="w-full bg-gray-50 border border-gray-200 rounded-lg px-2.5 py-2 text-sm focus:ring-2 focus:ring-violet-500/20 focus:border-violet-500 focus:outline-none transition-all font-medium text-gray-600"
+                        className="w-full min-w-0 text-base bg-gray-50 border border-gray-200 rounded-lg px-2.5 py-2 md:text-sm focus:ring-2 focus:ring-violet-500/20 focus:border-violet-500 focus:outline-none transition-all font-medium text-gray-600"
                         value={editingBlock.socialHandle || ''}
                         onChange={(e) => updateBlock({ ...editingBlock, socialHandle: e.target.value })}
                         placeholder={getSocialPlatformOption(editingBlock.socialPlatform)?.placeholder ?? 'yourhandle'}
@@ -315,12 +394,13 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
 
                     {/* Icon Color Style */}
                     <div>
-                      <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1.5">Icon Style</label>
-                      <div className="flex gap-2">
+                      <p id="block-icon-style" className="block text-xs md:text-[10px] font-bold text-gray-600 uppercase tracking-wider mb-1.5">Icon Style</p>
+                      <div role="group" aria-labelledby="block-icon-style" className="flex gap-2">
                         <button
                           type="button"
+                          aria-pressed={!editingBlock.textColor || editingBlock.textColor === 'text-brand'}
                           onClick={() => updateBlock({ ...editingBlock, textColor: 'text-brand' })}
-                          className={`flex-1 py-2 px-3 rounded-lg border text-xs font-semibold transition-all flex items-center justify-center gap-2 ${
+                          className={`min-w-0 min-h-11 flex-1 py-2 px-1 sm:px-3 rounded-lg border text-xs font-semibold transition-all flex items-center justify-center gap-2 ${
                             !editingBlock.textColor || editingBlock.textColor === 'text-brand'
                               ? 'bg-violet-600 text-white border-violet-600'
                               : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
@@ -331,8 +411,9 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
                         </button>
                         <button
                           type="button"
+                          aria-pressed={editingBlock.textColor === 'text-gray-700'}
                           onClick={() => updateBlock({ ...editingBlock, textColor: 'text-gray-700' })}
-                          className={`flex-1 py-2 px-3 rounded-lg border text-xs font-semibold transition-all flex items-center justify-center gap-2 ${
+                          className={`min-w-0 min-h-11 flex-1 py-2 px-1 sm:px-3 rounded-lg border text-xs font-semibold transition-all flex items-center justify-center gap-2 ${
                             editingBlock.textColor === 'text-gray-700'
                               ? 'bg-gray-800 text-white border-gray-800'
                               : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
@@ -343,8 +424,9 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
                         </button>
                         <button
                           type="button"
+                          aria-pressed={editingBlock.textColor === 'text-black'}
                           onClick={() => updateBlock({ ...editingBlock, textColor: 'text-black' })}
-                          className={`flex-1 py-2 px-3 rounded-lg border text-xs font-semibold transition-all flex items-center justify-center gap-2 ${
+                          className={`min-w-0 min-h-11 flex-1 py-2 px-1 sm:px-3 rounded-lg border text-xs font-semibold transition-all flex items-center justify-center gap-2 ${
                             editingBlock.textColor === 'text-black'
                               ? 'bg-black text-white border-black'
                               : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
@@ -376,7 +458,7 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
 	                {editingBlock.type === BlockType.SOCIAL && (
 	                  <div className="space-y-4">
 	                    <div className="p-1 bg-gray-100 rounded-xl flex">
-	                      <button
+	                      <button type="button" aria-pressed={!isYouTubeActive}
 	                        className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all ${!isYouTubeActive ? 'bg-white shadow text-gray-900' : 'text-gray-500 hover:text-gray-900'}`}
 	                        onClick={() =>
 	                          updateBlock({
@@ -391,7 +473,7 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
 	                      >
 	                        Platforms
 	                      </button>
-	                      <button
+	                      <button type="button" aria-pressed={isYouTubeActive}
 	                        className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all flex items-center justify-center gap-1 ${isYouTubeActive ? 'bg-red-500 shadow text-white' : 'text-gray-500 hover:text-red-600'}`}
 	                        onClick={() =>
 	                          updateBlock({
@@ -409,8 +491,8 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
 	                    {!isYouTubeActive && (
 	                      <div className="space-y-4">
 	                        <div>
-	                          <label className="block text-xs font-bold text-gray-400 uppercase tracking-wider mb-2">Platform</label>
-	                          <div className="grid grid-cols-3 gap-2">
+	                          <p id="block-social-platform" className="block text-xs font-bold text-gray-600 uppercase tracking-wider mb-2">Platform</p>
+	                          <div role="group" aria-labelledby="block-social-platform" className="grid grid-cols-2 gap-2 sm:grid-cols-3">
 	                            {SOCIAL_PLATFORM_OPTIONS.map((platform) => {
 	                              const active = platform.id === resolvedSocialPlatform;
 	                              return (
@@ -418,7 +500,8 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
 	                                  key={platform.id}
 	                                  type="button"
 	                                  onClick={() => handleSelectSocialPlatform(platform.id)}
-	                                  className={`p-3 rounded-2xl border text-left transition-all flex items-center gap-2 ${active ? 'bg-gray-900 text-white border-gray-900 shadow-md' : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'}`}
+	                                  aria-pressed={active}
+	                                  className={`min-w-0 min-h-11 p-2 sm:p-3 rounded-2xl border text-left transition-all flex items-center gap-2 ${active ? 'bg-gray-900 text-white border-gray-900 shadow-md' : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'}`}
 	                                  title={platform.label}
 	                                >
 	                                  <platform.icon size={16} className={active ? 'text-white' : 'text-gray-500'} />
@@ -430,12 +513,12 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
 	                        </div>
 
 	                        <div>
-	                          <label className="block text-xs font-bold text-gray-400 uppercase tracking-wider mb-2">
+	                          <label htmlFor="block-social-handle" className="block text-xs font-bold text-gray-600 uppercase tracking-wider mb-2">
 	                            {resolvedSocialOption?.kind === 'url' ? 'URL' : 'Username / Handle'}
 	                          </label>
-	                          <input
+	                          <input id="block-social-handle"
 	                            type="text"
-	                            className="w-full bg-gray-50 border border-gray-200 rounded-xl p-3.5 focus:ring-2 focus:ring-black/5 focus:border-black focus:outline-none transition-all font-medium text-gray-600"
+	                            className="w-full min-w-0 text-base bg-gray-50 border border-gray-200 rounded-xl p-3.5 focus:ring-2 focus:ring-black/5 focus:border-black focus:outline-none transition-all font-medium text-gray-600"
 	                            value={resolvedSocialHandle}
 	                            onChange={(e) => handleChangeSocialInput(e.target.value)}
 	                            placeholder={resolvedSocialOption?.placeholder ?? 'yourhandle'}
@@ -458,12 +541,13 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
 
 	                        {/* Icon Color Style for SOCIAL blocks */}
 	                        <div>
-	                          <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1.5">Icon Color</label>
-	                          <div className="flex gap-2">
+	                          <p id="block-social-color" className="block text-xs md:text-[10px] font-bold text-gray-600 uppercase tracking-wider mb-1.5">Icon Color</p>
+	                          <div role="group" aria-labelledby="block-social-color" className="flex gap-2">
 	                            <button
 	                              type="button"
+	                              aria-pressed={editingBlock.textColor === 'text-brand'}
 	                              onClick={() => updateBlock({ ...editingBlock, textColor: 'text-brand' })}
-	                              className={`flex-1 py-2 px-3 rounded-lg border text-xs font-semibold transition-all flex items-center justify-center gap-2 ${
+	                              className={`min-w-0 min-h-11 flex-1 py-2 px-1 sm:px-3 rounded-lg border text-xs font-semibold transition-all flex items-center justify-center gap-2 ${
 	                                editingBlock.textColor === 'text-brand'
 	                                  ? 'bg-violet-600 text-white border-violet-600'
 	                                  : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
@@ -474,8 +558,9 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
 	                            </button>
 	                            <button
 	                              type="button"
+	                              aria-pressed={!editingBlock.textColor || editingBlock.textColor === 'text-black'}
 	                              onClick={() => updateBlock({ ...editingBlock, textColor: undefined })}
-	                              className={`flex-1 py-2 px-3 rounded-lg border text-xs font-semibold transition-all flex items-center justify-center gap-2 ${
+	                              className={`min-w-0 min-h-11 flex-1 py-2 px-1 sm:px-3 rounded-lg border text-xs font-semibold transition-all flex items-center justify-center gap-2 ${
 	                                !editingBlock.textColor || editingBlock.textColor === 'text-black'
 	                                  ? 'bg-gray-800 text-white border-gray-800'
 	                                  : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
@@ -497,19 +582,19 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
                         
                         {/* A. Channel Config */}
                         <div>
-                             <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-2 flex justify-between">
-                                Channel ID
+                             <div className="text-xs font-bold text-gray-600 uppercase tracking-wider mb-2 flex justify-between">
+                                <label htmlFor="block-channel-id">Channel ID</label>
                                 <a href="https://commentpicker.com/youtube-channel-id.php" target="_blank" rel="noreferrer" className="text-[10px] text-red-500 underline flex items-center">Find ID <ExternalLink size={8} className="ml-1"/></a>
-                             </label>
+                             </div>
                              <div className="flex gap-2">
-                                <input 
+                                <input id="block-channel-id"
                                     type="text" 
-                                    className="w-full bg-white border border-gray-200 rounded-xl p-3 focus:ring-2 focus:ring-red-500/20 focus:outline-none text-sm placeholder-gray-400 font-mono"
+                                    className="w-full min-w-0 text-base bg-white border border-gray-200 rounded-xl p-3 focus:ring-2 focus:ring-red-500/20 focus:outline-none md:text-sm placeholder-gray-400 font-mono"
                                     value={editingBlock.channelId || ''}
                                     onChange={(e) => updateBlock({...editingBlock, channelId: e.target.value})}
                                     placeholder="UC..."
                                 />
-                                <button 
+                                <button type="button" aria-label="Fetch latest videos" aria-busy={isFetching}
                                     onClick={fetchLatestFromRSS}
                                     disabled={isFetching || !editingBlock.channelId}
                                     className="bg-red-500 text-white px-4 rounded-xl font-bold text-xs hover:bg-red-600 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center min-w-[44px]"
@@ -518,26 +603,26 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
                                     {isFetching ? <Loader2 size={18} className="animate-spin"/> : <RefreshCw size={18} />}
                                 </button>
                              </div>
-                             {fetchError && <p className="text-red-500 text-xs mt-2 font-medium">{fetchError}</p>}
+                             {fetchError && <p role="alert" className="text-red-700 text-xs mt-2 font-medium">{fetchError}</p>}
                         </div>
 
                         {/* B. Display Mode Toggle (Always Visible) */}
                         <div>
-                            <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">Video Layout</label>
-                            <div className="grid grid-cols-3 gap-2">
-                                <button 
+                            <p id="block-video-layout" className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">Video Layout</p>
+                            <div role="group" aria-labelledby="block-video-layout" className="grid grid-cols-3 gap-2">
+                                <button type="button" aria-pressed={!editingBlock.youtubeMode || editingBlock.youtubeMode === 'single'}
                                     onClick={() => updateBlock({...editingBlock, youtubeMode: 'single', colSpan: 3, rowSpan: 3})}
                                     className={`p-2 rounded-xl text-xs font-medium border flex flex-col items-center justify-center gap-2 h-20 transition-all ${editingBlock.youtubeMode === 'single' || !editingBlock.youtubeMode ? 'bg-red-500 text-white border-red-500 shadow-md ring-2 ring-red-200' : 'bg-white text-gray-500 border-gray-200 hover:bg-gray-50'}`}
                                 >
                                     <Square size={20}/> Single
                                 </button>
-                                <button 
+                                <button type="button" aria-pressed={editingBlock.youtubeMode === 'grid'}
                                     onClick={() => updateBlock({...editingBlock, youtubeMode: 'grid', colSpan: 6, rowSpan: 6})}
                                     className={`p-2 rounded-xl text-xs font-medium border flex flex-col items-center justify-center gap-2 h-20 transition-all ${editingBlock.youtubeMode === 'grid' ? 'bg-red-500 text-white border-red-500 shadow-md ring-2 ring-red-200' : 'bg-white text-gray-500 border-gray-200 hover:bg-gray-50'}`}
                                 >
                                     <Grid3X3 size={20}/> Grid
                                 </button>
-                                <button 
+                                <button type="button" aria-pressed={editingBlock.youtubeMode === 'list'}
                                     onClick={() => updateBlock({...editingBlock, youtubeMode: 'list', colSpan: 6, rowSpan: 6})}
                                     className={`p-2 rounded-xl text-xs font-medium border flex flex-col items-center justify-center gap-2 h-20 transition-all ${editingBlock.youtubeMode === 'list' ? 'bg-red-500 text-white border-red-500 shadow-md ring-2 ring-red-200' : 'bg-white text-gray-500 border-gray-200 hover:bg-gray-50'}`}
                                 >
@@ -554,33 +639,33 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
 	                         {/* Image Upload for Block */}
 	                         {(editingBlock.type === BlockType.MEDIA || editingBlock.type === BlockType.LINK) && (
 	                             <div className="mb-4">
-                                <label className="block text-xs font-bold text-gray-400 uppercase tracking-wider mb-2">Upload Image {editingBlock.type === BlockType.LINK ? '(Optional Background)' : ''}</label>
-                                <div className="relative group cursor-pointer border-2 border-dashed border-gray-300 rounded-xl p-4 hover:border-black transition-colors" onClick={() => document.getElementById('block-img-upload')?.click()}>
-                                    <input id="block-img-upload" type="file" className="hidden" accept="image/*" onChange={handleBlockImageUpload} />
+                                <label htmlFor="block-img-upload" className="block text-xs font-bold text-gray-600 uppercase tracking-wider mb-2">Upload Image {editingBlock.type === BlockType.LINK ? '(Optional Background)' : ''}</label>
+                                <div className="relative rounded-xl border-2 border-dashed border-gray-300 p-4 transition-colors hover:border-black focus-within:ring-2 focus-within:ring-violet-600">
+                                    <input id="block-img-upload" type="file" className="absolute inset-0 h-full w-full cursor-pointer opacity-0" accept="image/*" onChange={handleBlockImageUpload} />
                                     <div className="flex flex-col items-center gap-2 text-gray-500">
                                         <Upload size={20} />
-                                        <span className="text-xs">Click to upload</span>
+                                        <span className="text-xs">Choose an image</span>
                                     </div>
                                     {editingBlock.imageUrl && (
-                                        <div className="mt-2 text-[10px] text-green-600 font-medium text-center">Image Selected</div>
+                                        <div role="status" className="mt-2 text-[10px] text-green-600 font-medium text-center">Image Selected</div>
                                     )}
                                 </div>
                              </div>
                          )}
 
-                        <label className="block text-xs font-bold text-gray-400 uppercase tracking-wider mb-2">
+                        <label htmlFor="block-content" className="block text-xs font-bold text-gray-600 uppercase tracking-wider mb-2">
                             {editingBlock.type === BlockType.MEDIA ? 'Media URL / Path' :
                             editingBlock.type === BlockType.MAP ? 'Address / City' : 'Destination URL'}
                         </label>
-                        <input
-                            type="text"
-                            className="w-full bg-gray-50 border border-gray-200 rounded-xl p-3.5 focus:ring-2 focus:ring-black/5 focus:border-black focus:outline-none transition-all font-mono text-xs text-gray-600"
+                        <input id="block-content"
+                            type="text" inputMode={editingBlock.type === BlockType.MAP ? 'text' : 'url'}
+                            className="w-full min-w-0 text-base bg-gray-50 border border-gray-200 rounded-xl p-3.5 focus:ring-2 focus:ring-black/5 focus:border-black focus:outline-none transition-all font-mono md:text-xs text-gray-600"
                             value={editingBlock.type === BlockType.MEDIA ? (editingBlock.imageUrl || '') : (editingBlock.content || '')}
                             onChange={(e) => {
                                 if (editingBlock.type === BlockType.MEDIA) updateBlock({...editingBlock, imageUrl: e.target.value});
                                 else updateBlock({...editingBlock, content: e.target.value});
                             }}
-                            placeholder={editingBlock.type === BlockType.MEDIA ? '/images/photo.jpg, video.mp4 or URL' : 'https://...'}
+                            placeholder={editingBlock.type === BlockType.MEDIA ? '/images/photo.jpg, video.mp4 or URL' : editingBlock.type === BlockType.MAP ? 'City or street address' : 'https://...'}
                         />
                         {editingBlock.type === BlockType.MEDIA && (
                             <p className="text-[10px] text-gray-400 mt-1.5">Supports images, GIFs, and videos (.mp4, .webm, .mov)</p>
@@ -590,11 +675,11 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
 
                 {(editingBlock.type === BlockType.TEXT || editingBlock.type === BlockType.LINK || editingBlock.type === BlockType.SOCIAL) && (
                     <div>
-                        <label className="block text-xs font-bold text-gray-400 uppercase tracking-wider mb-2">
+                        <label htmlFor="block-description" className="block text-xs font-bold text-gray-600 uppercase tracking-wider mb-2">
                             {editingBlock.type === BlockType.TEXT ? 'Description' : 'Subtitle / Details'}
                         </label>
-                        <textarea 
-                            className="w-full bg-gray-50 border border-gray-200 rounded-xl p-3.5 focus:ring-2 focus:ring-black/5 focus:border-black focus:outline-none transition-all font-medium text-gray-600 h-28 resize-none"
+                        <textarea id="block-description"
+                            className="w-full min-w-0 text-base bg-gray-50 border border-gray-200 rounded-xl p-3.5 focus:ring-2 focus:ring-black/5 focus:border-black focus:outline-none transition-all font-medium text-gray-600 h-28 resize-none"
                             value={editingBlock.type === BlockType.TEXT ? (editingBlock.content || '') : (editingBlock.subtext || '')}
                             onChange={(e) => {
                                 if (editingBlock.type === BlockType.TEXT) updateBlock({...editingBlock, content: e.target.value});
@@ -608,18 +693,18 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
 		            {/* Appearance (Colors) */}
 		            {editingBlock.type !== BlockType.SPACER && (
 		                <div className="space-y-4">
-	                    <label className="block text-xs font-bold text-gray-400 uppercase tracking-wider flex items-center gap-2">
+	                    <p id="block-background" className="text-xs font-bold text-gray-600 uppercase tracking-wider flex items-center gap-2">
 	                        <Palette size={14}/> Background
-	                    </label>
+	                    </p>
                     
                     {/* Solid Colors */}
                     <div className="space-y-2">
                         <span className="text-[10px] font-semibold text-gray-400 uppercase">Solid Colors</span>
-                        <div className="grid grid-cols-5 gap-3">
+                        <div role="group" aria-labelledby="block-background" className="grid grid-cols-5 gap-3">
                             {BASE_COLORS.filter(c => c.type === 'solid').map(c => {
                                 const active = isSelectedColor(c);
                                 return (
-                                    <button
+                                    <button type="button" aria-label={c.name} aria-pressed={active}
                                         key={c.name}
                                         onClick={() => updateBlock({...editingBlock, color: c.bg, textColor: c.text, customBackground: undefined})}
                                         className={`h-10 rounded-full border shadow-sm transition-all transform active:scale-95 ${c.bg} ${active ? 'ring-2 ring-offset-2 ring-gray-900 scale-110' : 'hover:scale-105'} flex items-center justify-center`}
@@ -636,7 +721,7 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
 	            )}
 
             <div className="pt-6 border-t border-gray-100">
-                 <button 
+                 <button type="button"
                     onClick={() => onDelete(editingBlock.id)}
                     className="w-full py-3 text-red-500 font-medium hover:bg-red-50 rounded-xl transition-colors flex items-center justify-center gap-2"
                  >
@@ -675,7 +760,7 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
 	                  { type: BlockType.MAP, label: 'Map', icon: MapPin, color: 'bg-amber-500' },
 	                  { type: BlockType.SPACER, label: 'Spacer', icon: MoveVertical, color: 'bg-gray-600' },
 	                ].map((btn) => (
-	                  <button
+	                  <button type="button"
 	                    key={btn.type}
 	                    onClick={() => addBlock(btn.type)}
 	                    className="flex flex-col items-center gap-2 p-4 bg-white border border-gray-100 rounded-2xl hover:border-gray-200 hover:shadow-lg transition-all group"
@@ -694,12 +779,12 @@ const EditorSidebar: React.FC<EditorSidebarProps> = ({
 	      </div>
 
 	      {profile.showBranding !== false && (
-	        <div className="p-4 bg-gray-50 border-t border-gray-100">
+	        <div className="shrink-0 p-4 bg-gray-50 border-t border-gray-100 [@media(max-height:500px)]:hidden">
 	           <p className="text-xs text-center text-gray-400 font-medium">OpenBento &bull; Open Source</p>
 	        </div>
 	      )}
-	    </div>
-	  );
+    </aside>
+  );
 };
 
 export default EditorSidebar;

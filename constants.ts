@@ -63,4 +63,7 @@ export const BASE_COLORS = [
   { name: 'Aurora', bg: 'bg-gradient-to-t from-gray-900 via-purple-900 to-violet-600', text: 'text-white', hex: 'linear-gradient(0deg, #111827 0%, #581c87 50%, #7c3aed 100%)', textHex: '#ffffff', type: 'gradient' },
 ];
 
-export const AVATAR_PLACEHOLDER = "https://picsum.photos/200/200";
+// Older projects stored this remote placeholder even when no photo was selected.
+// Treat it as empty in the editor and exports without rewriting existing backups.
+export const AVATAR_PLACEHOLDER = 'https://picsum.photos/200/200';
+export const avatarSource = (url?: string) => url && url !== AVATAR_PLACEHOLDER ? url : '';

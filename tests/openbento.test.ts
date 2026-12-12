@@ -5,12 +5,16 @@ import { test } from 'node:test';
 import { runInNewContext, Script } from 'node:vm';
 import JSZip from 'jszip';
 import { BlockType, type SiteData } from '../types';
+import {
+  byPosition, ensureBlocksHavePositions, getOccupiedCells, migrateBlocksToNewGrid, reflowGrid, resolveOverlaps,
+} from '../services/grid';
+import { avatarSource, AVATAR_PLACEHOLDER } from '../constants';
 import { isPublicKey, projectRefFromUrl } from '../services/analytics';
 import { analyticsQuery, EVENT_LIMIT, parseAnalyticsRows } from '../services/analyticsQuery';
 import { buildSiteArchive, generatePreviewSrcDoc } from '../services/exportService';
 import {
   createBento, exportBentoToJSON, getActiveBentoId, getAllBentos, getBento,
-  importBentoFromJSON, initializeApp, parseBentoJSON, updateBentoData,
+  importBentoFromJSON, initializeApp, parseBentoJSON, updateBentoData, saveBentoEdits, deleteBento,
 } from '../services/storageService';
 
 function mockStorage() {
@@ -76,6 +80,83 @@ test('bad files, storage corruption and quota errors preserve the current bento'
   assert.equal(updateBentoData(original.id, data), false);
   assert.equal(getActiveBentoId(), original.id);
   assert.deepEqual(getBento(original.id), original);
+});
+
+test('an older tab can save a copy without replacing an edited or deleted bento', t => {
+  mockStorage();
+  t.mock.method(Date, 'now', () => 123456);
+  const original = createBento('Original');
+  const stale = getBento(original.id)!;
+  const draft = example();
+  const updated = saveBentoEdits(original, draft, original.name);
+  assert.equal(typeof updated, 'object');
+  if (typeof updated === 'string') throw new Error('Expected successful edit');
+  assert.equal(updated.updatedAt, stale.updatedAt);
+  assert.equal(saveBentoEdits(stale, stale.data, 'Stale'), 'conflict');
+  assert.deepEqual(getBento(original.id), updated);
+  const copy = importBentoFromJSON({ ...stale.data, name: 'Recovered' });
+  assert.equal(getAllBentos().length, 2);
+  assert.deepEqual(getBento(copy.id)?.data.profile, stale.data.profile);
+  assert.equal(deleteBento(original.id), true);
+  assert.equal(saveBentoEdits(updated, draft, original.name), 'conflict');
+  assert.equal(getBento(original.id), null);
+  assert.deepEqual(getBento(copy.id), copy);
+});
+
+test('quota failures can be retried, and edits to other projects do not conflict', () => {
+  const storage = mockStorage();
+  const original = createBento('Original');
+  const other = createBento('Other');
+  const draft = example();
+  const write = storage.setItem;
+  storage.setItem = () => { throw new Error('QuotaExceeded'); };
+  assert.equal(saveBentoEdits(original, draft, 'Retry'), 'error');
+  storage.setItem = write;
+  assert.equal(updateBentoData(other.id, draft, 'Updated elsewhere'), true);
+  const updated = saveBentoEdits(original, draft, 'Retry');
+  assert.deepEqual(getBento(original.id), updated);
+  assert.deepEqual(getBento(original.id)?.data, draft);
+  assert.equal(getBento(other.id)?.name, 'Updated elsewhere');
+  assert.equal(saveBentoEdits(other, draft, 'Stale rename'), 'conflict');
+});
+
+test('full-width and overlapping blocks find distinct slots beyond row 200', () => {
+  const blocks = Array.from({ length: 7 }, (_, index) => ({
+    id: 'block-' + index, type: BlockType.TEXT, colSpan: 9, rowSpan: 50,
+  }));
+  const placed = ensureBlocksHavePositions(blocks);
+  const collided = blocks.map(block => ({ ...block, gridColumn: 1, gridRow: 1 }));
+  for (const result of [placed, resolveOverlaps(collided), reflowGrid(placed)]) {
+    assert.deepEqual(result.map(b => b.gridRow), [1, 51, 101, 151, 201, 251, 301]);
+    assert.equal(getOccupiedCells(result).size, 7 * 9 * 50);
+    assert.deepEqual(result.map(b => b.id), blocks.map(b => b.id));
+  }
+  assert.equal(ensureBlocksHavePositions(placed), placed);
+});
+
+test('legacy positions migrate once and sparse mobile sorting leaves desktop coordinates intact', () => {
+  const block = { id: 'a', type: BlockType.LINK, colSpan: 1, rowSpan: 1, gridColumn: 2, gridRow: 3 };
+  const migrated = migrateBlocksToNewGrid([block]);
+  assert.deepEqual(migrated, [{ ...block, colSpan: 3, rowSpan: 3, gridColumn: 4, gridRow: 7 }]);
+  const sparse = [...migrated, { ...block, id: 'end', gridRow: 10000 }, { ...block, id: 'start' }];
+  const ordered = [...sparse].sort(byPosition);
+  assert.deepEqual(ordered.map(b => b.id), ['start', 'a', 'end']);
+  assert.deepEqual(sparse.map(b => b.gridRow), [7, 10000, 3]);
+  assert.equal(getOccupiedCells(sparse).size, 11);
+});
+
+test('a project without a photo needs no third-party avatar, including old backups', () => {
+  mockStorage();
+  const original = createBento('🎨 Art');
+  assert.equal(avatarSource(original.data.profile.avatarUrl), '');
+  const previous = { ...original.data, profile: { ...original.data.profile, avatarUrl: AVATAR_PLACEHOLDER } };
+  assert.equal(avatarSource(previous.profile.avatarUrl), '');
+  assert.equal(avatarSource('https://example.test/me.png'), 'https://example.test/me.png');
+  for (const data of [original.data, previous]) {
+    const html = generatePreviewSrcDoc(data);
+    assert.ok(!html.includes(AVATAR_PLACEHOLDER));
+    assert.match(html, /class="avatar-placeholder"[^>]*>🎨<\/span>/);
+  }
 });
 
 test('concurrent first loads share a single template at the configured Vite base path', async t => {

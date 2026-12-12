@@ -3,7 +3,7 @@ import { BlockData, BlockType } from '../types';
 import { Youtube, MoveVertical, Play, Loader2, Pencil, Move, Check, X, Trash2 } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { getSocialPlatformOption, inferSocialPlatformFromUrl } from '../socialPlatforms';
-import { openSafeUrl, isValidYouTubeChannelId, isValidLocationString, sanitizeUrl } from '../utils/security';
+import { isValidYouTubeChannelId, isValidLocationString, sanitizeUrl } from '../utils/security';
 
 // Apple TV style 3D tilt effect hook
 const useTiltEffect = (isEnabled: boolean = true) => {
@@ -76,7 +76,20 @@ interface BlockProps {
   onResizeStart?: (block: BlockData, e: React.PointerEvent<HTMLButtonElement>) => void;
   onInlineUpdate?: (block: BlockData) => void;
   enableTiltEffect?: boolean; // Apple TV style 3D tilt on hover
+  readOnly?: boolean;
   previewMode?: boolean; // In preview mode, clicks navigate to URLs instead of editing
+}
+
+const modified = (event: React.KeyboardEvent | React.MouseEvent) =>
+  event.altKey || event.ctrlKey || event.metaKey || event.shiftKey;
+
+// Native buttons handle both Enter and Space. Only suppress repeated or
+// modified activations, without listening to keyboard events on the whole card.
+function guardActivation(event: React.KeyboardEvent<HTMLButtonElement>) {
+  if ((event.key === 'Enter' || event.key === ' ') &&
+      (event.repeat || event.nativeEvent.isComposing || modified(event))) {
+    event.preventDefault();
+  }
 }
 
 const Block: React.FC<BlockProps> = ({
@@ -94,10 +107,13 @@ const Block: React.FC<BlockProps> = ({
   enableResize,
   isResizing,
   onResizeStart,
-  onInlineUpdate,
+  onInlineUpdate: updateInline,
   enableTiltEffect,
   previewMode,
+  readOnly = false,
 }) => {
+  const editable = !readOnly && !previewMode;
+  const onInlineUpdate = editable ? updateInline : undefined;
   // Apple TV tilt effect
   const { elementRef: tiltRef, tiltStyle, handleMouseMove: onTiltMove, handleMouseLeave: onTiltLeave, handleMouseEnter: onTiltEnter } = useTiltEffect(enableTiltEffect);
   const [fetchedVideos, setFetchedVideos] = useState<Array<{ id: string; title: string; thumbnail: string }>>(block.youtubeVideos || []);
@@ -110,14 +126,27 @@ const Block: React.FC<BlockProps> = ({
   const [editSubtextValue, setEditSubtextValue] = useState(block.subtext || '');
   const titleInputRef = useRef<HTMLInputElement>(null);
   const subtextInputRef = useRef<HTMLInputElement>(null);
+  const titleButton = useRef<HTMLButtonElement>(null);
+  const subtitleButton = useRef<HTMLButtonElement>(null);
+  const returnFocus = useRef<'title' | 'subtitle' | null>(null);
 
   // Media repositioning state
-  const [isRepositioning, setIsRepositioning] = useState(false);
+  const [repositioning, setIsRepositioning] = useState(false);
+  const isRepositioning = editable && repositioning;
   const [mediaPosition, setMediaPosition] = useState<{ x: number; y: number }>(
     block.mediaPosition || { x: 50, y: 50 }
   );
   const [dragStart, setDragStart] = useState<{ x: number; y: number; posX: number; posY: number } | null>(null);
   const mediaContainerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (editable) return;
+    setIsEditingTitle(false);
+    setIsEditingSubtext(false);
+    setIsRepositioning(false);
+    setDragStart(null);
+    setMediaPosition(block.mediaPosition || { x: 50, y: 50 });
+  }, [editable, block.mediaPosition]);
 
   // Update media position when block changes
   useEffect(() => {
@@ -204,38 +233,41 @@ const Block: React.FC<BlockProps> = ({
   }, [isEditingSubtext]);
 
   const handleTitleSave = () => {
-    if (onInlineUpdate && editTitleValue !== block.title) {
+    if (onInlineUpdate && editTitleValue !== (block.title || '')) {
       onInlineUpdate({ ...block, title: editTitleValue });
     }
     setIsEditingTitle(false);
   };
 
   const handleSubtextSave = () => {
-    if (onInlineUpdate && editSubtextValue !== block.subtext) {
+    if (onInlineUpdate && editSubtextValue !== (block.subtext || '')) {
       onInlineUpdate({ ...block, subtext: editSubtextValue });
     }
     setIsEditingSubtext(false);
   };
 
-  const handleTitleKeyDown = (e: React.KeyboardEvent) => {
+  const handleInlineKey = (e: React.KeyboardEvent<HTMLInputElement>, field: 'title' | 'subtitle') => {
+    if (e.nativeEvent.isComposing || modified(e) || !['Enter', 'Escape'].includes(e.key)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    returnFocus.current = field;
     if (e.key === 'Enter') {
-      e.preventDefault();
-      handleTitleSave();
-    } else if (e.key === 'Escape') {
+      if (field === 'title') handleTitleSave();
+      else handleSubtextSave();
+    } else {
       setEditTitleValue(block.title || '');
-      setIsEditingTitle(false);
-    }
-  };
-
-  const handleSubtextKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      handleSubtextSave();
-    } else if (e.key === 'Escape') {
       setEditSubtextValue(block.subtext || '');
+      setIsEditingTitle(false);
       setIsEditingSubtext(false);
     }
   };
+
+  useEffect(() => {
+    if (!returnFocus.current || isEditingTitle || isEditingSubtext) return;
+    const target = returnFocus.current === 'title' ? titleButton : subtitleButton;
+    target.current?.focus({ preventScroll: true });
+    returnFocus.current = null;
+  }, [isEditingTitle, isEditingSubtext]);
 
   useEffect(() => {
     if (block.type === BlockType.SOCIAL && block.channelId && (!block.youtubeVideos || block.youtubeVideos.length === 0)) {
@@ -345,10 +377,11 @@ const Block: React.FC<BlockProps> = ({
   };
 
   const resizeHandle =
-    enableResize && onResizeStart ? (
+    editable && !isRepositioning && enableResize && onResizeStart ? (
       <button
         type="button"
         aria-label="Resize block"
+        tabIndex={-1}
         data-resize-handle="true"
         className={`absolute bottom-2 right-2 z-30 transition-opacity pointer-events-auto ${
           isResizing ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
@@ -370,6 +403,77 @@ const Block: React.FC<BlockProps> = ({
       </button>
     ) : null;
   
+  const dragProps = editable ? {
+    draggable: !isResizing && !isRepositioning,
+    onDragStartCapture: (e: React.DragEvent<HTMLDivElement>) => {
+      if (isResizing || isRepositioning ||
+          (e.target as Element).closest('input, textarea, a, button:not([data-edit-block])')) {
+        e.preventDefault();
+        return;
+      }
+      onDragStart(block.id, e);
+    },
+    onDragEnter: () => onDragEnter(block.id),
+    onDragOver: (e: React.DragEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      onDragOver?.(e);
+    },
+    onDragEndCapture: onDragEnd,
+    onDrop: (e: React.DragEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      onDrop(block.id, e);
+    },
+  } : { draggable: false };
+
+  const platform = block.socialPlatform ? getSocialPlatformOption(block.socialPlatform) : undefined;
+  const label = block.channelTitle || block.title ||
+    (block.socialHandle && platform ? `${platform.label} ${block.socialHandle}` : '') ||
+    (block.type === BlockType.TEXT && block.content?.slice(0, 60)) ||
+    block.type.toLowerCase().replace('_', ' ');
+  const actionClass = 'absolute inset-0 z-[1] rounded-[inherit] focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-4 focus-visible:outline-violet-600';
+  const focusClass = 'focus-within:outline focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-violet-600';
+
+  // These are siblings of the content, never buttons nested inside a link.
+  const editorControls = editable && !isRepositioning && (
+    <>
+      <button
+        type="button"
+        data-edit-block
+        aria-label={`Edit block ${label}`}
+        className={actionClass}
+        onKeyDown={guardActivation}
+        onClick={event => {
+          event.stopPropagation();
+          if (!event.defaultPrevented && !modified(event) && !isDragging && !isResizing) onEdit(block);
+        }}
+      />
+      <button
+        type="button"
+        aria-label={`Delete block ${label}`}
+        title="Delete block"
+        className="absolute top-1 left-1 z-20 flex h-6 w-6 items-center justify-center rounded-md bg-red-600 text-white opacity-0 transition-opacity hover:bg-red-700 group-hover:opacity-100 focus:opacity-100 focus-visible:ring-2 focus-visible:ring-white"
+        onKeyDown={guardActivation}
+        onClick={event => {
+          event.stopPropagation();
+          if (!event.defaultPrevented && !modified(event) && !isDragging && !isResizing) onDelete(block.id);
+        }}
+      >
+        <Trash2 size={14} aria-hidden="true" />
+      </button>
+      {resizeHandle}
+    </>
+  );
+
+  const previewUrl = previewMode ? sanitizeUrl(
+    platform && block.socialHandle && (block.type === BlockType.SOCIAL_ICON || block.type === BlockType.SOCIAL)
+      ? platform.buildUrl(block.socialHandle)
+      : block.content
+  ) : '';
+  const previewLink = previewUrl && (
+    <a className={actionClass} href={previewUrl} target="_blank" rel="noopener noreferrer"
+      aria-label={`Open ${label} in a new tab`} />
+  );
+
   // Explicit grid positioning (if defined)
   const gridPositionStyle: React.CSSProperties = {};
   if (block.gridColumn !== undefined) {
@@ -391,32 +495,10 @@ const Block: React.FC<BlockProps> = ({
         <motion.div
             layoutId={block.id}
             layout
-            draggable={!isResizing}
-            onDragStartCapture={(e) => {
-              if (isResizing) {
-                e.preventDefault();
-                return;
-              }
-              if ((e.target as HTMLElement)?.closest('[data-resize-handle="true"]')) {
-                e.preventDefault();
-                return;
-              }
-              onDragStart(block.id, e);
-            }}
-            onDragEnter={() => onDragEnter(block.id)}
-            onDragOver={(e) => {
-              e.preventDefault();
-              onDragOver?.(e);
-            }}
-            onDragEndCapture={onDragEnd}
-            onDrop={(e) => {
-              e.preventDefault();
-              onDrop(block.id, e);
-            }}
-            onClick={() => onEdit(block)}
+            {...dragProps}
             data-block-id={block.id}
             className={`
-                relative ${colClass} ${rowClass} cursor-pointer h-full
+                relative ${colClass} ${rowClass} ${editable ? 'cursor-pointer' : ''} ${focusClass} h-full
                 ${isSelected ? 'ring-2 ring-blue-500/50 bg-blue-50/50' : 'hover:bg-gray-100/50'}
                 ${isDragTarget ? 'ring-2 ring-violet-500 bg-violet-50/50 scale-[1.02]' : ''}
                 ${isDragging ? 'opacity-40 scale-95' : ''}
@@ -425,11 +507,11 @@ const Block: React.FC<BlockProps> = ({
 	            `}
 	            style={{ borderRadius, ...gridPositionStyle }}
 	        >
-	             <div className={`text-gray-300 flex flex-col items-center gap-1 ${isSelected || isDragTarget ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}`}>
+	             {editable && <div className={`text-gray-300 flex flex-col items-center gap-1 ${isSelected || isDragTarget ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}`}>
 	                 <MoveVertical size={20} />
 	                 <span className="text-xs font-medium uppercase tracking-wider">Spacer</span>
-	             </div>
-	             {resizeHandle}
+	             </div>}
+	             {editorControls}
 	        </motion.div>
 	      );
 	  }
@@ -437,12 +519,10 @@ const Block: React.FC<BlockProps> = ({
   // Social Icon Block (small, icon-only)
   if (block.type === BlockType.SOCIAL_ICON) {
     const platform = block.socialPlatform;
-    const handle = block.socialHandle || '';
     const option = platform ? getSocialPlatformOption(platform) : undefined;
     const BrandIcon = option?.brandIcon;
     const FallbackIcon = option?.icon;
     const brandColor = option?.brandColor;
-    const url = option && handle ? option.buildUrl(handle) : '';
 
     // Determine if we should show colored or grey/black icon
     // Use brand color by default, but respect textColor if explicitly set
@@ -456,42 +536,13 @@ const Block: React.FC<BlockProps> = ({
           : undefined;
 
     return (
-      <motion.a
+      <motion.div
         layoutId={block.id}
         layout
-        href={url || undefined}
-        target="_blank"
-        rel="noopener noreferrer"
-        draggable={!isResizing}
-        onDragStartCapture={(e) => {
-          if (isResizing) {
-            e.preventDefault();
-            return;
-          }
-          if ((e.target as HTMLElement)?.closest('[data-resize-handle="true"]')) {
-            e.preventDefault();
-            return;
-          }
-          onDragStart(block.id, e);
-        }}
-        onDragEnter={() => onDragEnter(block.id)}
-        onDragOver={(e) => {
-          e.preventDefault();
-          onDragOver?.(e);
-        }}
-        onDragEndCapture={onDragEnd}
-        onDrop={(e) => {
-          e.preventDefault();
-          onDrop(block.id, e);
-        }}
-        onClick={(e) => {
-          if (e.ctrlKey || e.metaKey) return; // Allow link click
-          e.preventDefault();
-          onEdit(block);
-        }}
+        {...dragProps}
         data-block-id={block.id}
         className={`
-          bento-item relative cursor-pointer overflow-hidden h-full
+          bento-item relative ${focusClass} overflow-hidden h-full
           ${block.color || 'bg-white'}
           ${isSelected ? 'ring-2 ring-violet-500 shadow-lg' : 'hover:ring-2 hover:ring-gray-300 hover:shadow-md'}
           ${isDragTarget ? 'ring-2 ring-violet-500 bg-violet-50/50 scale-105' : ''}
@@ -520,23 +571,9 @@ const Block: React.FC<BlockProps> = ({
           />
         ) : null}
 
-        {/* Delete button - appears on hover (not in preview mode) */}
-        {!previewMode && (
-          <button
-            onClick={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              onDelete(block.id);
-            }}
-            className="absolute top-1 left-1 p-1 bg-red-500/80 hover:bg-red-600 text-white rounded-md opacity-0 group-hover:opacity-100 transition-opacity z-20"
-            title="Delete"
-          >
-            <Trash2 size={12} />
-          </button>
-        )}
-
-        {resizeHandle}
-      </motion.a>
+        {editorControls}
+        {previewLink}
+      </motion.div>
     );
   }
 
@@ -606,10 +643,9 @@ const Block: React.FC<BlockProps> = ({
 
             {/* Subscribe Button */}
             <a
-              href={block.channelId && isValidYouTubeChannelId(block.channelId) ? `https://youtube.com/channel/${block.channelId}?sub_confirmation=1` : '#'}
+              href={previewMode && block.channelId && isValidYouTubeChannelId(block.channelId) ? `https://youtube.com/channel/${block.channelId}?sub_confirmation=1` : undefined}
               target="_blank"
               rel="noopener noreferrer"
-              onClick={(e) => e.stopPropagation()}
               className={`inline-flex items-center gap-0.5 md:gap-1 bg-red-500 hover:bg-red-600 text-white font-semibold rounded-full shadow hover:shadow-md transition-all px-2 py-1 md:px-2.5 md:py-1 text-[8px] md:text-[10px] shrink-0 ${
                 isLandscape ? 'self-start' : 'self-center'
               }`}
@@ -630,10 +666,9 @@ const Block: React.FC<BlockProps> = ({
                 {displayVideos.length > 0 ? displayVideos.map((vid, idx) => (
                   <a
                     key={idx}
-                    href={`https://youtube.com/watch?v=${vid.id}`}
+                    href={previewMode ? `https://youtube.com/watch?v=${vid.id}` : undefined}
                     target="_blank"
                     rel="noopener noreferrer"
-                    onClick={(e) => e.stopPropagation()}
                     className="relative overflow-hidden group/vid rounded-md md:rounded-lg bg-gray-100 block"
                   >
                     <img src={vid.thumbnail} alt={vid.title} className="w-full h-full object-cover" />
@@ -660,33 +695,7 @@ const Block: React.FC<BlockProps> = ({
       <motion.div
         layoutId={block.id}
         layout
-        draggable={!isResizing}
-        onDragStartCapture={(e) => {
-          if (isResizing) {
-            e.preventDefault();
-            return;
-          }
-          if ((e.target as HTMLElement)?.closest('[data-resize-handle="true"]')) {
-            e.preventDefault();
-            return;
-          }
-          onDragStart(block.id, e);
-        }}
-        onDragEnter={() => onDragEnter(block.id)}
-        onDragOver={(e) => {
-          e.preventDefault();
-          onDragOver?.(e);
-        }}
-        onDragEndCapture={onDragEnd}
-        onDrop={(e) => {
-          e.preventDefault();
-          onDrop(block.id, e);
-        }}
-        onClick={() => {
-          if (!previewMode) {
-            onEdit(block);
-          }
-        }}
+        {...dragProps}
         data-block-id={block.id}
         initial={{ opacity: 0, scale: 0.9 }}
         animate={{ opacity: 1, scale: 1 }}
@@ -696,7 +705,7 @@ const Block: React.FC<BlockProps> = ({
           borderRadius,
           ...(block.customBackground ? { background: block.customBackground } : {}),
         }}
-        className={`bento-item group relative overflow-hidden ${block.color || 'bg-white'} ${colClass} ${rowClass} cursor-pointer h-full
+        className={`bento-item group relative ${focusClass} overflow-hidden ${block.color || 'bg-white'} ${colClass} ${rowClass} h-full
           ${isSelected ? 'ring-4 ring-blue-500 shadow-xl z-20' : 'ring-1 ring-black/5'}
           ${!isSelected ? 'shadow-sm hover:shadow-xl' : ''}
           ${isDragTarget ? 'ring-2 ring-violet-500 z-20 scale-[1.02]' : ''}
@@ -708,22 +717,7 @@ const Block: React.FC<BlockProps> = ({
         {isDragTarget && (
           <div className="absolute -left-3 top-1/2 -translate-y-1/2 w-1.5 h-16 bg-violet-500 rounded-full shadow-md shadow-violet-500/30 animate-pulse z-30" />
         )}
-        {resizeHandle}
-
-        {/* Delete button - appears on hover (not in preview mode) */}
-        {!previewMode && (
-          <button
-            onClick={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              onDelete(block.id);
-            }}
-            className="absolute top-2 left-2 p-1.5 bg-red-500/80 hover:bg-red-600 text-white rounded-lg opacity-0 group-hover:opacity-100 transition-opacity z-20 backdrop-blur-sm"
-            title="Delete block"
-          >
-            <Trash2 size={14} />
-          </button>
-        )}
+        {editorControls}
 
         <YouTubeGridContent />
       </motion.div>
@@ -744,48 +738,13 @@ const Block: React.FC<BlockProps> = ({
     <motion.div
       layoutId={block.id}
       layout
-      draggable={!isResizing}
-      onDragStartCapture={(e) => {
-        if (isResizing) {
-          e.preventDefault();
-          return;
-        }
-        if ((e.target as HTMLElement)?.closest('[data-resize-handle="true"]')) {
-          e.preventDefault();
-          return;
-        }
-        onDragStart(block.id, e);
-      }}
-      onDragEnter={() => onDragEnter(block.id)}
-      onDragOver={(e) => {
-        e.preventDefault();
-        onDragOver?.(e);
-      }}
-      onDragEndCapture={onDragEnd}
-      onDrop={(e) => {
-        e.preventDefault();
-        onDrop(block.id, e);
-      }}
-      onClick={() => {
-        if (previewMode) {
-          // In preview mode, navigate to block URL with security validation
-          let url = block.content;
-          if (block.type === BlockType.SOCIAL && block.socialPlatform && block.socialHandle) {
-            const option = getSocialPlatformOption(block.socialPlatform);
-            url = option?.buildUrl(block.socialHandle);
-          }
-          // SECURITY: Only open safe URLs (http/https)
-          openSafeUrl(url);
-        } else {
-          onEdit(block);
-        }
-      }}
+      {...dragProps}
       data-block-id={block.id}
       initial={{ opacity: 0, scale: 0.9 }}
       animate={{ opacity: 1, scale: 1 }}
       whileHover={enableTiltEffect ? undefined : { y: -4, transition: { duration: 0.2 } }}
       style={{ ...gridPositionStyle }}
-      className={`${colClass} ${rowClass} cursor-pointer select-none h-full
+      className={`${colClass} ${rowClass} select-none h-full
         ${isDragTarget ? 'z-20 scale-[1.02]' : ''}
         ${isDragging ? 'opacity-40 scale-95' : ''}
         ${enableTiltEffect ? 'transform-gpu' : ''}
@@ -797,7 +756,7 @@ const Block: React.FC<BlockProps> = ({
         onMouseLeave={enableTiltEffect ? onTiltLeave : undefined}
         onMouseEnter={enableTiltEffect ? onTiltEnter : undefined}
         style={{ ...finalStyle, borderRadius, ...tiltWrapperStyle }}
-        className={`bento-item group relative overflow-hidden w-full h-full ${!block.customBackground && !isLinkWithImage && !isRichYoutube ? (block.color || 'bg-white') : ''} ${block.textColor || 'text-gray-900'}
+        className={`bento-item group relative ${focusClass} overflow-hidden w-full h-full ${!block.customBackground && !isLinkWithImage && !isRichYoutube ? (block.color || 'bg-white') : ''} ${block.textColor || 'text-gray-900'}
           ${isSelected ? 'ring-4 ring-blue-500 shadow-xl' : 'ring-1 ring-black/5'}
           ${!isSelected && !enableTiltEffect ? 'shadow-sm hover:shadow-xl' : 'shadow-sm'}
           ${isDragTarget ? 'ring-2 ring-violet-500' : ''}
@@ -811,28 +770,14 @@ const Block: React.FC<BlockProps> = ({
       {/* Glare effect for Apple TV tilt */}
       {enableTiltEffect && (
         <div
-          className="absolute inset-0 pointer-events-none z-30 opacity-0 group-hover:opacity-100 transition-opacity duration-300"
+          className="absolute inset-0 pointer-events-none z-30 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity duration-300"
           style={{
             background: `radial-gradient(circle at var(--glare-x, 50%) var(--glare-y, 50%), rgba(255,255,255,0.25) 0%, transparent 60%)`,
           }}
         />
       )}
-      {/* Delete button - appears on hover (not in preview mode) */}
-      {!previewMode && (
-        <button
-          onClick={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            onDelete(block.id);
-          }}
-          className="absolute top-2 left-2 p-1.5 bg-red-500/80 hover:bg-red-600 text-white rounded-lg opacity-0 group-hover:opacity-100 transition-opacity z-20 backdrop-blur-sm"
-          title="Delete block"
-        >
-          <Trash2 size={14} />
-        </button>
-      )}
-
-      {resizeHandle}
+      {editorControls}
+      {previewLink}
 
       {/* Gradient overlay for image backgrounds - only when there's text */}
       {(isRichYoutube || isLinkWithImage) && (block.title || block.subtext || block.channelTitle) && !isRepositioning && (
@@ -845,12 +790,13 @@ const Block: React.FC<BlockProps> = ({
           {/* Reposition button - appears on hover */}
           {!isRepositioning && onInlineUpdate && (
             <button
+              type="button"
               onClick={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
                 setIsRepositioning(true);
               }}
-              className="absolute top-2 right-2 p-2 bg-black/60 hover:bg-black/80 text-white rounded-lg opacity-0 group-hover:opacity-100 transition-opacity z-20 backdrop-blur-sm"
+              className="absolute top-2 right-2 p-2 bg-black/60 hover:bg-black/80 text-white rounded-lg opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity z-20 backdrop-blur-sm"
               title="Reposition image"
             >
               <Move size={16} />
@@ -871,6 +817,7 @@ const Block: React.FC<BlockProps> = ({
               </div>
               <div className="absolute bottom-2 left-1/2 -translate-x-1/2 flex gap-2">
                 <button
+                  type="button"
                   onClick={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
@@ -882,6 +829,7 @@ const Block: React.FC<BlockProps> = ({
                   <X size={16} />
                 </button>
                 <button
+                  type="button"
                   onClick={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
@@ -932,12 +880,13 @@ const Block: React.FC<BlockProps> = ({
               {/* Reposition button - appears on hover */}
               {!isRepositioning && onInlineUpdate && (
                 <button
+                  type="button"
                   onClick={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
                     setIsRepositioning(true);
                   }}
-                  className="absolute top-2 right-2 p-2 bg-black/60 hover:bg-black/80 text-white rounded-lg opacity-0 group-hover:opacity-100 transition-opacity pointer-events-auto z-20 backdrop-blur-sm"
+                  className="absolute top-2 right-2 p-2 bg-black/60 hover:bg-black/80 text-white rounded-lg opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity pointer-events-auto z-20 backdrop-blur-sm"
                   title="Reposition media"
                 >
                   <Move size={16} />
@@ -956,6 +905,7 @@ const Block: React.FC<BlockProps> = ({
                   {/* Save/Cancel buttons */}
                   <div className="absolute bottom-2 left-1/2 -translate-x-1/2 flex gap-2 pointer-events-auto z-20">
                     <button
+                      type="button"
                       onClick={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
@@ -967,6 +917,7 @@ const Block: React.FC<BlockProps> = ({
                       <X size={16} />
                     </button>
                     <button
+                      type="button"
                       onClick={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
@@ -995,6 +946,8 @@ const Block: React.FC<BlockProps> = ({
               {/* SECURITY: Only render iframe if location is valid (not a URL/script) */}
               {isValidLocationString(block.content) ? (
                 <iframe
+                    title={block.title || 'Location map'}
+                    tabIndex={-1}
                     width="100%"
                     height="100%"
                     className="opacity-95 grayscale-[20%] group-hover:grayscale-0 transition-all duration-500"
@@ -1061,65 +1014,75 @@ const Block: React.FC<BlockProps> = ({
             <div className={`${block.type === BlockType.TEXT ? 'flex flex-col justify-center h-full' : 'mt-auto'}`}>
               {/* Editable Title */}
               <div className="group/title relative">
-                {isEditingTitle ? (
+                {onInlineUpdate && isEditingTitle ? (
                   <input
                     ref={titleInputRef}
+                    aria-label="Block title"
                     type="text"
                     value={editTitleValue}
                     onChange={(e) => setEditTitleValue(e.target.value)}
                     onBlur={handleTitleSave}
-                    onKeyDown={handleTitleKeyDown}
+                    onKeyDown={event => handleInlineKey(event, 'title')}
                     onClick={(e) => e.stopPropagation()}
                     className={`font-bold leading-tight tracking-tight bg-transparent border-b-2 border-violet-500 outline-none w-full pointer-events-auto ${block.type === BlockType.TEXT ? `${textSizes.titleText} mb-2` : textSizes.titleDefault} ${isLinkWithImage ? 'text-white' : ''}`}
                     placeholder="Title..."
                   />
                 ) : (
-                  <h3
-                    className={`font-bold leading-tight tracking-tight cursor-text ${block.type === BlockType.TEXT ? `${textSizes.titleText} mb-2` : textSizes.titleDefault} ${isLinkWithImage ? 'text-white drop-shadow-lg' : ''}`}
-                    onClick={(e) => {
-                      if (onInlineUpdate) {
-                        e.stopPropagation();
-                        setIsEditingTitle(true);
-                      }
-                    }}
-                  >
-                    {block.channelTitle || block.title || <span className="opacity-40 italic">Add title...</span>}
-                    {onInlineUpdate && !block.channelTitle && (
-                      <Pencil size={12} className="inline-block ml-2 opacity-0 group-hover/title:opacity-50 transition-opacity" />
-                    )}
+                  <h3 className={`font-bold leading-tight tracking-tight ${block.type === BlockType.TEXT ? `${textSizes.titleText} mb-2` : textSizes.titleDefault} ${isLinkWithImage ? 'text-white drop-shadow-lg' : ''}`}>
+                    {onInlineUpdate && !block.channelTitle ? (
+                      <button
+                        ref={titleButton}
+                        type="button"
+                        aria-label={`Edit title of ${label}`}
+                        className="pointer-events-auto cursor-text rounded text-left focus-visible:ring-2 focus-visible:ring-violet-500"
+                        onKeyDown={guardActivation}
+                        onClick={event => {
+                          event.stopPropagation();
+                          if (!modified(event)) setIsEditingTitle(true);
+                        }}
+                      >
+                        {block.title || <span className="opacity-40 italic">Add title...</span>}
+                        <Pencil aria-hidden="true" size={12} className="inline-block ml-2 opacity-0 group-hover/title:opacity-50 transition-opacity" />
+                      </button>
+                    ) : block.channelTitle || block.title}
                   </h3>
                 )}
               </div>
 
               {/* Editable Subtext */}
               <div className="group/subtext relative">
-                {isEditingSubtext ? (
+                {onInlineUpdate && isEditingSubtext ? (
                   <input
                     ref={subtextInputRef}
+                    aria-label="Block subtitle"
                     type="text"
                     value={editSubtextValue}
                     onChange={(e) => setEditSubtextValue(e.target.value)}
                     onBlur={handleSubtextSave}
-                    onKeyDown={handleSubtextKeyDown}
+                    onKeyDown={event => handleInlineKey(event, 'subtitle')}
                     onClick={(e) => e.stopPropagation()}
                     className={`${textSizes.subtext} font-medium bg-transparent border-b-2 border-violet-500 outline-none w-full pointer-events-auto mt-1 ${isLinkWithImage ? 'text-white/70' : 'opacity-60'}`}
                     placeholder="Subtitle..."
                   />
                 ) : (
                   (block.subtext || onInlineUpdate) && (
-                    <p
-                      className={`${textSizes.subtext} mt-1 font-medium cursor-text ${isLinkWithImage ? 'text-white/80 drop-shadow' : 'opacity-60'}`}
-                      onClick={(e) => {
-                        if (onInlineUpdate) {
-                          e.stopPropagation();
-                          setIsEditingSubtext(true);
-                        }
-                      }}
-                    >
-                      {block.subtext || <span className="opacity-40 italic text-xs">Add subtitle...</span>}
-                      {onInlineUpdate && (
-                        <Pencil size={10} className="inline-block ml-1.5 opacity-0 group-hover/subtext:opacity-50 transition-opacity" />
-                      )}
+                    <p className={`${textSizes.subtext} mt-1 font-medium ${isLinkWithImage ? 'text-white/80 drop-shadow' : 'opacity-60'}`}>
+                      {onInlineUpdate ? (
+                        <button
+                          ref={subtitleButton}
+                          type="button"
+                          aria-label={`Edit subtitle of ${label}`}
+                          className="pointer-events-auto cursor-text rounded text-left focus-visible:ring-2 focus-visible:ring-violet-500"
+                          onKeyDown={guardActivation}
+                          onClick={event => {
+                            event.stopPropagation();
+                            if (!modified(event)) setIsEditingSubtext(true);
+                          }}
+                        >
+                          {block.subtext || <span className="opacity-40 italic text-xs">Add subtitle...</span>}
+                          <Pencil aria-hidden="true" size={10} className="inline-block ml-1.5 opacity-0 group-hover/subtext:opacity-50 transition-opacity" />
+                        </button>
+                      ) : block.subtext}
                     </p>
                   )
                 )}

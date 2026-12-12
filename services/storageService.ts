@@ -1,5 +1,5 @@
 import { SavedBento, SiteData, BlockType, BlockData, UserProfile } from '../types';
-import { AVATAR_PLACEHOLDER } from '../constants';
+import { MAX_GRID_ROW } from './grid';
 
 const STORAGE_KEY = 'openbento_bentos';
 const ACTIVE_BENTO_KEY = 'openbento_active_bento';
@@ -92,7 +92,7 @@ export const parseBentoJSON = (input: unknown): SiteData & { name?: string } => 
     if (!isObject(block) || !Object.values(BlockType).includes(block.type as BlockType) ||
         !inRange(block.colSpan, 1, 9) || !inRange(block.rowSpan, 1, 50) ||
         (block.gridColumn !== undefined && !inRange(block.gridColumn, 1, 9)) ||
-        (block.gridRow !== undefined && !inRange(block.gridRow, 1, 10000))) {
+        (block.gridRow !== undefined && !inRange(block.gridRow, 1, MAX_GRID_ROW))) {
       throw new Error(`Invalid type or layout for block ${index + 1}.`);
     }
     assertFields(block, ['id', 'title', 'content', 'subtext', 'imageUrl', 'color', 'customBackground',
@@ -121,7 +121,7 @@ export const parseBentoJSON = (input: unknown): SiteData & { name?: string } => 
       ...profile,
       name: profile.name ?? 'My Bento',
       bio: profile.bio ?? '',
-      avatarUrl: profile.avatarUrl || AVATAR_PLACEHOLDER,
+      avatarUrl: profile.avatarUrl ?? '',
       theme: profile.theme ?? 'light',
       primaryColor: profile.primaryColor ?? 'blue',
       showBranding: profile.showBranding ?? true,
@@ -213,7 +213,7 @@ export const createBento = (name: string): SavedBento => {
       profile: {
         name: name || 'My Bento',
         bio: 'Digital creator & developer.\nBuilding awesome things.',
-        avatarUrl: AVATAR_PLACEHOLDER,
+        avatarUrl: '',
         theme: 'light' as const,
         primaryColor: 'blue',
         showBranding: true,
@@ -333,10 +333,32 @@ export const initializeApp = async (): Promise<SavedBento> => {
   return initialLoad;
 };
 
-// Save name, profile and blocks together, including batched edits from the JSON editor.
+// Keep the read/check/write in one synchronous operation. A tab with an older
+// snapshot must not silently overwrite a renamed, edited or deleted project.
+// Comparing the actual content also works for saves in the same millisecond.
+export const saveBentoEdits = (
+  expected: SavedBento, data: SiteData, name: string,
+): SavedBento | 'conflict' | 'error' => {
+  try {
+    const bentos = readBentos();
+    const index = bentos.findIndex(item => item.id === expected.id);
+    const current = bentos[index];
+    if (!current || current.name !== expected.name || JSON.stringify(current.data) !== JSON.stringify(expected.data)) {
+      return 'conflict';
+    }
+    const updated = { ...current, updatedAt: Date.now(), name, data };
+    bentos[index] = updated;
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(bentos));
+    return updated;
+  } catch {
+    return 'error';
+  }
+};
+
+// Compatibility for callers without an editor snapshot.
 export const updateBentoData = (id: string, data: SiteData, name?: string): boolean => {
   const bento = getBento(id);
-  return !!bento && saveBento({ ...bento, name: name ?? bento.name, data });
+  return !!bento && typeof saveBentoEdits(bento, data, name ?? bento.name) === 'object';
 };
 
 // ============ EXPORT / IMPORT ============

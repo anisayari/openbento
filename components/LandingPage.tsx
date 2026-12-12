@@ -12,13 +12,13 @@ const LandingPage: React.FC<LandingPageProps> = ({ onStart }) => {
       
       {/* Navbar */}
       <nav className="fixed top-0 left-0 right-0 z-50">
-        <div className="max-w-7xl mx-auto px-6 py-4">
-          <div className="bg-white rounded-2xl border border-gray-200 shadow-sm px-4 py-3 flex items-center justify-between">
-            <div className="flex items-center gap-3">
+        <div className="max-w-7xl mx-auto px-2 py-2 sm:px-6 sm:py-4">
+          <div className="bg-white rounded-2xl border border-gray-200 shadow-sm px-3 py-3 flex items-center justify-between gap-2 sm:px-4">
+            <div className="flex items-center gap-2 sm:gap-3">
               <div className="w-9 h-9 bg-gray-900 text-white rounded-xl flex items-center justify-center font-bold text-sm shadow-sm">
                 B
               </div>
-              <span className="font-bold text-lg tracking-tight">OpenBento</span>
+              <span className="font-bold text-base sm:text-lg tracking-tight">OpenBento</span>
             </div>
             <div className="flex items-center gap-3">
               <a 
@@ -32,9 +32,9 @@ const LandingPage: React.FC<LandingPageProps> = ({ onStart }) => {
               </a>
               <button 
                 onClick={onStart}
-                className="bg-gray-900 text-white px-5 py-2.5 rounded-xl text-sm font-semibold hover:bg-black transition-all shadow-md hover:shadow-lg flex items-center gap-2"
+                className="bg-gray-900 text-white whitespace-nowrap px-3 sm:px-5 py-2.5 rounded-xl text-sm font-semibold hover:bg-black transition-all shadow-md hover:shadow-lg flex items-center gap-2"
               >
-                Get Started <ArrowRight size={16} />
+                Get Started <ArrowRight size={16} className="hidden min-[360px]:block" />
               </button>
             </div>
           </div>
@@ -42,7 +42,7 @@ const LandingPage: React.FC<LandingPageProps> = ({ onStart }) => {
       </nav>
 
       {/* Hero Section */}
-      <section className="pt-36 pb-20 px-6 relative">
+      <section className="pt-28 sm:pt-36 pb-20 px-4 sm:px-6 relative">
         {/* Decorative elements */}
         <div className="absolute top-20 left-10 w-72 h-72 bg-purple-200 rounded-full blur-[120px] opacity-40" />
         <div className="absolute top-40 right-10 w-96 h-96 bg-blue-200 rounded-full blur-[120px] opacity-30" />
@@ -53,34 +53,21 @@ const LandingPage: React.FC<LandingPageProps> = ({ onStart }) => {
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.7, ease: [0.25, 0.8, 0.25, 1] }}
           >
-            {/* Bento.me Sunset Banner */}
-            <a 
-              href="https://bento.me/home/bento-sunset" 
-              target="_blank" 
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-3 px-5 py-2.5 rounded-full bg-amber-50 border border-amber-200 text-sm font-medium text-amber-800 mb-6 hover:shadow-md transition-all group"
-            >
-              <span className="text-lg">🌅</span>
-              <span>Bento.me shuts down Feb 13, 2026 — <span className="underline group-hover:text-orange-900">Don't be sad, OpenBento is here!</span></span>
-              <ChevronRight size={16} className="group-hover:translate-x-1 transition-transform" />
+            <a href="#features"
+              className="mb-6 inline-flex min-h-10 items-center gap-2 rounded-full bg-amber-50 px-4 text-sm font-medium text-amber-900 hover:bg-amber-100">
+              <Sparkles size={16} /> Explore the editor <ChevronRight size={16} />
             </a>
-
-            {/* Main Heading */}
-            <h1 className="text-5xl sm:text-6xl md:text-7xl font-bold tracking-tight leading-[1.05] mb-8">
-              <span className="text-gray-900">Craft your digital</span>
-              <br />
-              <span className="relative">
-                identity
-                <svg className="absolute -bottom-2 left-0 w-full" viewBox="0 0 300 12" fill="none">
+            <h1 className="text-[clamp(2rem,10vw,3rem)] sm:text-6xl md:text-7xl font-bold tracking-tight leading-[1.1] mb-6">
+              <span className="block">Your links,</span>
+              <span className="relative inline-block">
+                your layout
+                <svg aria-hidden="true" className="absolute -bottom-2 left-0 w-full" viewBox="0 0 300 12" fill="none">
                   <path d="M2 10C50 2 150 2 298 10" stroke="#F59E0B" strokeWidth="4" strokeLinecap="round"/>
                 </svg>
               </span>
-              <span className="text-gray-900">{" "}in minutes.</span>
             </h1>
-
-            <p className="text-xl text-gray-500 max-w-2xl mx-auto leading-relaxed mb-10">
-              The open-source alternative to Bento.me. Build a stunning link-in-bio page 
-              with our Bento-style editor. No coding required. Your data stays yours — forever.
+            <p className="text-lg sm:text-xl text-gray-600 max-w-xl mx-auto leading-relaxed mb-8">
+              Arrange your projects, videos and social profiles on one page. Edit in your browser and download a site you can host yourself.
             </p>
           </motion.div>
 
@@ -128,17 +115,17 @@ const LandingPage: React.FC<LandingPageProps> = ({ onStart }) => {
                     <div className="w-3 h-3 rounded-full bg-amber-400" />
                     <div className="w-3 h-3 rounded-full bg-green-400" />
                   </div>
-                  <div className="flex-1 mx-4">
-                    <div className="bg-gray-100 rounded-lg px-4 py-1.5 text-sm text-gray-500 font-mono">
+                  <div className="flex-1 min-w-0 sm:mx-4">
+                    <div className="bg-gray-100 rounded-lg px-4 py-1.5 text-sm text-gray-600 font-mono truncate">
                       yourname.github.io/bento
                     </div>
                   </div>
                 </div>
                 
                 {/* Preview Content */}
-                <div className="bg-[#FAFAFA] p-8 min-h-[400px] flex">
+                <div className="bg-[#FAFAFA] p-4 sm:p-8 min-h-[400px] flex flex-col gap-6 sm:flex-row">
                   {/* Left Profile */}
-                  <div className="w-1/3 pr-6 flex flex-col justify-center">
+                  <div className="sm:w-1/3 flex flex-col justify-center items-center sm:items-start text-center sm:text-left">
                     <div className="w-24 h-24 rounded-full bg-gray-200 mb-4 shadow-sm" />
                     <h3 className="text-2xl font-bold text-gray-900">Alex Chen</h3>
                     <p className="text-gray-500 text-sm mt-1">Creative Developer</p>
@@ -159,15 +146,15 @@ const LandingPage: React.FC<LandingPageProps> = ({ onStart }) => {
             </div>
 
             {/* Floating elements */}
-            <div className="absolute -right-8 top-1/4 bg-white rounded-xl p-3 shadow-lg border border-gray-100 animate-float">
+            <div className="hidden md:block absolute -right-4 top-1/4 bg-white rounded-xl p-3 shadow-lg border border-gray-100 animate-float">
               <div className="flex items-center gap-2">
                 <div className="w-8 h-8 rounded-lg bg-green-100 flex items-center justify-center">
                   <Zap size={16} className="text-green-600" />
                 </div>
-                <span className="text-xs font-semibold text-gray-700">Deploy in 1 click</span>
+                <span className="text-xs font-semibold text-gray-700">Export ZIP</span>
               </div>
             </div>
-            <div className="absolute -left-8 bottom-1/4 bg-white rounded-xl p-3 shadow-lg border border-gray-100 animate-float-delayed">
+            <div className="hidden md:block absolute -left-4 bottom-1/4 bg-white rounded-xl p-3 shadow-lg border border-gray-100 animate-float-delayed">
               <div className="flex items-center gap-2">
                 <div className="w-8 h-8 rounded-lg bg-purple-100 flex items-center justify-center">
                   <Shield size={16} className="text-purple-600" />
@@ -179,22 +166,8 @@ const LandingPage: React.FC<LandingPageProps> = ({ onStart }) => {
         </div>
       </section>
 
-      {/* Trusted By / Social Proof */}
-      <section className="py-16 border-y border-gray-200 bg-white">
-        <div className="max-w-7xl mx-auto px-6">
-          <p className="text-center text-sm font-medium text-gray-400 uppercase tracking-wider mb-8">
-            Trusted by creators worldwide
-          </p>
-          <div className="flex flex-wrap items-center justify-center gap-12 opacity-50">
-            {['Developers', 'Designers', 'Creators', 'Freelancers', 'Artists'].map((text, i) => (
-              <span key={i} className="text-2xl font-bold text-gray-300">{text}</span>
-            ))}
-          </div>
-        </div>
-      </section>
-
       {/* Features Section */}
-      <section id="features" className="py-24 px-6">
+      <section id="features" className="scroll-mt-24 py-16 px-6">
         <div className="max-w-7xl mx-auto">
           <div className="text-center mb-16">
             <motion.div
@@ -204,8 +177,8 @@ const LandingPage: React.FC<LandingPageProps> = ({ onStart }) => {
               transition={{ duration: 0.6 }}
             >
               <span className="text-sm font-semibold text-purple-600 uppercase tracking-wider">Features</span>
-              <h2 className="text-4xl font-bold tracking-tight mt-3 mb-4">Everything you need, nothing you don't</h2>
-              <p className="text-gray-500 max-w-xl mx-auto">Simple, powerful tools to create your perfect link-in-bio page.</p>
+              <h2 className="text-4xl font-bold tracking-tight mt-3 mb-4">Build your page block by block</h2>
+              <p className="text-gray-500 max-w-xl mx-auto">Start with a link, a photo or a short note.</p>
             </motion.div>
           </div>
           
@@ -221,7 +194,7 @@ const LandingPage: React.FC<LandingPageProps> = ({ onStart }) => {
               { 
                 icon: <div className="text-3xl">📱</div>, 
                 title: 'Mobile Responsive', 
-                desc: 'Looks perfect on every device. Preview in real-time.',
+                desc: 'Switch to the phone preview as you edit.',
                 bg: 'bg-blue-50',
                 border: 'border-blue-100'
               },
@@ -234,15 +207,15 @@ const LandingPage: React.FC<LandingPageProps> = ({ onStart }) => {
               },
               { 
                 icon: <div className="text-3xl">🚀</div>, 
-                title: 'One-Click Deploy', 
-                desc: 'Export to GitHub Pages or any static host in seconds.',
+                title: 'Download your site',
+                desc: 'Choose a hosting target and follow the setup guide inside your ZIP.',
                 bg: 'bg-amber-50',
                 border: 'border-amber-100'
               },
               { 
                 icon: <div className="text-3xl">🔒</div>, 
                 title: 'Privacy First', 
-                desc: 'No tracking, no analytics, no cookies. Your data stays in your browser.',
+                desc: 'Analytics are off by default. Linked media may load from external providers.',
                 bg: 'bg-emerald-50',
                 border: 'border-emerald-100'
               },
@@ -288,7 +261,7 @@ const LandingPage: React.FC<LandingPageProps> = ({ onStart }) => {
             {[
               { step: '01', title: 'Design', desc: 'Use our visual editor to create your perfect layout' },
               { step: '02', title: 'Customize', desc: 'Add your links, colors, and personal touch' },
-              { step: '03', title: 'Deploy', desc: 'Export and host anywhere for free' },
+              { step: '03', title: 'Deploy', desc: 'Upload your exported files to your chosen host' },
             ].map((item, i) => (
               <motion.div
                 key={i}
@@ -322,16 +295,16 @@ const LandingPage: React.FC<LandingPageProps> = ({ onStart }) => {
               Ready to stand out?
             </h2>
             <p className="text-xl text-gray-500 mb-10">
-              Join thousands of creators who've built their digital identity with OpenBento.
+              Your draft lives in this browser. Download a JSON backup to keep a copy or move to another device.
             </p>
             <button 
               onClick={onStart}
-              className="group h-16 px-10 rounded-2xl bg-gray-900 text-white font-semibold text-xl hover:bg-black transition-all shadow-2xl hover:shadow-3xl hover:scale-[1.02] inline-flex items-center gap-3"
+              className="group min-h-14 px-5 py-2 sm:px-10 rounded-2xl bg-gray-900 text-white font-semibold text-xl hover:bg-black transition-all shadow-2xl hover:shadow-3xl hover:scale-[1.02] inline-flex items-center gap-3"
             >
               Create Your Bento
               <ChevronRight size={24} className="group-hover:translate-x-1 transition-transform" />
             </button>
-            <p className="mt-6 text-sm text-gray-400">Free forever. No sign-up required.</p>
+            <p className="mt-6 text-sm text-gray-400">No sign-up required to edit.</p>
           </motion.div>
         </div>
       </section>
@@ -344,7 +317,7 @@ const LandingPage: React.FC<LandingPageProps> = ({ onStart }) => {
               <div className="w-8 h-8 bg-gray-900 text-white rounded-lg flex items-center justify-center font-bold text-sm">B</div>
               <span className="font-semibold">OpenBento</span>
             </div>
-            <div className="flex items-center gap-6 text-sm text-gray-500">
+            <div className="flex flex-wrap justify-center items-center gap-3 sm:gap-6 text-sm text-gray-600">
               <a href="https://github.com/yoanbernabeu/openbento" target="_blank" rel="noreferrer" className="hover:text-black transition-colors flex items-center gap-2">
                 <Github size={16} /> GitHub
               </a>
@@ -356,6 +329,7 @@ const LandingPage: React.FC<LandingPageProps> = ({ onStart }) => {
 
       {/* Custom Animations */}
       <style>{`
+        @media (prefers-reduced-motion: no-preference) {
         @keyframes float {
           0%, 100% { transform: translateY(0px); }
           50% { transform: translateY(-10px); }
@@ -365,6 +339,7 @@ const LandingPage: React.FC<LandingPageProps> = ({ onStart }) => {
         }
         .animate-float-delayed {
           animation: float 4s ease-in-out infinite 2s;
+        }
         }
       `}</style>
     </div>

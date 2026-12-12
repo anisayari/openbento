@@ -1,8 +1,8 @@
-import React, { useRef, useState, useEffect } from 'react';
+import React, { useRef, useState, useEffect, useId, useLayoutEffect } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Plus, Settings, Trash2, Upload, X, Code, User, Share2, BarChart3, CheckCircle, AlertCircle, Loader2, Database } from 'lucide-react';
 import type { SocialAccount, SocialPlatform, UserProfile, BlockData } from '../types';
-import { AVATAR_PLACEHOLDER } from '../constants';
+import { avatarSource } from '../constants';
 import { parseBentoJSON } from '../services/storageService';
 import { isPublicKey, projectRefFromUrl } from '../services/analytics';
 import ImageCropModal from './ImageCropModal';
@@ -32,11 +32,17 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
   blocks,
   onBlocksChange,
 }) => {
+  const settingsId = useId();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const footerRef = useRef<HTMLButtonElement>(null);
   const avatarInputRef = useRef<HTMLInputElement>(null);
   const [pendingAvatarSrc, setPendingAvatarSrc] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<TabType>('general');
 
   // Social accounts state
+  const addSocialRef = useRef<HTMLButtonElement>(null);
+  const newHandleRef = useRef<HTMLInputElement>(null);
   const [isAddingSocial, setIsAddingSocial] = useState(false);
   const [newPlatform, setNewPlatform] = useState<SocialPlatform>('instagram');
   const [newHandle, setNewHandle] = useState('');
@@ -52,6 +58,40 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
   const [setupLoading, setSetupLoading] = useState(false);
   const [setupResult, setSetupResult] = useState<{ ok: boolean; message: string; logs?: string[] } | null>(null);
   const [savedConfig, setSavedConfig] = useState<{ projectUrl?: string; anonKey?: string } | null>(null);
+
+  useLayoutEffect(() => {
+    if (!isOpen) return;
+    const opener = document.activeElement;
+    const overflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    closeRef.current?.focus({ preventScroll: true });
+    return () => {
+      document.body.style.overflow = overflow;
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true });
+    };
+  }, [isOpen]);
+
+  useEffect(() => {
+    // The image cropper is portalled to the body and handles its own keyboard events.
+    if (!isOpen || pendingAvatarSrc) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onClose();
+      } else if (event.key === 'Tab') {
+        const first = closeRef.current;
+        const last = footerRef.current;
+        const focused = document.activeElement;
+        if (!dialogRef.current?.contains(focused) || focused === (event.shiftKey ? first : last)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first)?.focus();
+        }
+      }
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, pendingAvatarSrc, onClose]);
 
   // Opening the tab must never enable tracking or replace the active site's configuration.
   useEffect(() => {
@@ -154,6 +194,17 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   }, [isOpen, activeTab, profile, blocks, bentoName]);
 
+  // Only move focus when starting a new account, not when revisiting the tab.
+  useEffect(() => {
+    if (isAddingSocial) newHandleRef.current?.focus();
+  }, [isAddingSocial]);
+
+  const finishAddingSocial = () => {
+    setNewHandle('');
+    setIsAddingSocial(false);
+    addSocialRef.current?.focus();
+  };
+
   const addSocialAccount = () => {
     if (!newHandle.trim()) return;
 
@@ -172,8 +223,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
       });
     }
 
-    setNewHandle('');
-    setIsAddingSocial(false);
+    finishAddingSocial();
   };
 
   const removeSocialAccount = (platform: SocialPlatform) => {
@@ -181,6 +231,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
       ...profile,
       socialAccounts: socialAccounts.filter(acc => acc.platform !== platform),
     });
+    addSocialRef.current?.focus();
   };
 
   const updateSocialHandle = (platform: SocialPlatform, handle: string) => {
@@ -221,7 +272,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const resetAvatar = () => setProfile({ ...profile, avatarUrl: AVATAR_PLACEHOLDER });
+  const resetAvatar = () => setProfile({ ...profile, avatarUrl: '' });
 
   const handleJsonSave = () => {
     try {
@@ -249,6 +300,21 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
     { id: 'json', label: 'Raw JSON', icon: <Code size={16} /> },
   ];
 
+  const handleTabKey = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    let next: number;
+    switch (event.key) {
+      case 'ArrowRight': next = (index + 1) % tabs.length; break;
+      case 'ArrowLeft': next = (index + tabs.length - 1) % tabs.length; break;
+      case 'Home': next = 0; break;
+      case 'End': next = tabs.length - 1; break;
+      default: return;
+    }
+    event.preventDefault();
+    setActiveTab(tabs[next].id);
+    document.getElementById(`${settingsId}-${tabs[next].id}`)?.focus();
+  };
+
   return (
     <AnimatePresence>
       {isOpen && (
@@ -256,27 +322,30 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
+          className="fixed inset-0 z-[70] flex items-center justify-center p-2 sm:p-4 bg-black/60 backdrop-blur-sm"
         >
           <motion.div
+            ref={dialogRef}
             initial={{ scale: 0.95, opacity: 0, y: 16 }}
             animate={{ scale: 1, opacity: 1, y: 0 }}
             exit={{ scale: 0.95, opacity: 0, y: 16 }}
-            className="bg-white rounded-2xl shadow-2xl max-w-2xl w-full overflow-hidden ring-1 ring-gray-900/5"
+            className="flex flex-col max-h-full min-w-0 bg-white rounded-2xl shadow-2xl max-w-2xl w-full overflow-y-auto overscroll-contain ring-1 ring-gray-900/5"
             role="dialog"
             aria-modal="true"
             aria-label="Settings"
           >
             {/* Header */}
-            <div className="p-6 pb-4 flex justify-between items-start border-b border-gray-100">
+            <div className="shrink-0 p-3 sm:p-6 sm:pb-4 [@media(max-height:440px)]:py-1 flex justify-between items-start border-b border-gray-100">
               <div>
-                <div className="w-9 h-9 bg-gray-900 rounded-full flex items-center justify-center text-white mb-3">
+                <div className="w-9 h-9 bg-gray-900 rounded-full hidden sm:flex [@media(max-height:440px)]:hidden items-center justify-center text-white mb-3">
                   <Settings size={18} />
                 </div>
                 <h2 className="text-base font-bold text-gray-900">Settings</h2>
                 <p className="text-gray-500 mt-1 text-xs">Profile, social accounts, and configuration.</p>
               </div>
               <button
+                ref={closeRef}
+                type="button"
                 onClick={onClose}
                 className="p-2 hover:bg-gray-100 rounded-full text-gray-500 transition-colors"
                 aria-label="Close settings"
@@ -286,12 +355,19 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
 
             {/* Tabs */}
-            <div className="px-6 pt-4 flex gap-1 border-b border-gray-100">
-              {tabs.map((tab) => (
+            <div role="tablist" aria-label="Settings" className="shrink-0 px-2 pt-2 sm:px-6 sm:pt-4 grid grid-cols-2 min-[480px]:grid-cols-4 sm:flex gap-1 border-b border-gray-100">
+              {tabs.map((tab, index) => (
                 <button
                   key={tab.id}
+                  type="button"
+                  role="tab"
+                  id={`${settingsId}-${tab.id}`}
+                  aria-selected={activeTab === tab.id}
+                  aria-controls={`${settingsId}-panel`}
+                  tabIndex={activeTab === tab.id ? 0 : -1}
                   onClick={() => setActiveTab(tab.id)}
-                  className={`flex items-center gap-2 px-4 py-2.5 text-sm font-medium rounded-t-lg transition-colors ${
+                  onKeyDown={(event) => handleTabKey(event, index)}
+                  className={`flex items-center justify-center gap-1 sm:gap-2 px-1 sm:px-4 py-2.5 [@media(max-height:440px)]:py-1.5 text-sm font-medium rounded-t-lg transition-colors ${
                     activeTab === tab.id
                       ? 'bg-gray-100 text-gray-900 border-b-2 border-gray-900 -mb-[2px]'
                       : 'text-gray-500 hover:text-gray-700 hover:bg-gray-50'
@@ -304,7 +380,14 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
 
             {/* Content */}
-            <div className="p-6 pt-4 space-y-6 max-h-[60vh] overflow-y-auto">
+            <div
+              key={activeTab}
+              role="tabpanel"
+              id={`${settingsId}-panel`}
+              aria-labelledby={`${settingsId}-${activeTab}`}
+              tabIndex={0}
+              className="p-3 sm:p-6 sm:pt-4 space-y-6 min-h-24 max-h-[60vh] overflow-y-auto [overflow-wrap:anywhere] focus-visible:-outline-offset-2"
+            >
               {/* GENERAL TAB */}
               {activeTab === 'general' && (
                 <>
@@ -313,9 +396,10 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                     <section className="space-y-3">
                       <h3 className="text-xs font-bold text-gray-400 uppercase tracking-wider">Bento</h3>
                       <div className="p-3 bg-white border border-gray-200 rounded-xl">
-                        <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1.5">Project Name</label>
+                        <label htmlFor={`${settingsId}-project-name`} className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1.5">Project Name</label>
                         <input
                           type="text"
+                          id={`${settingsId}-project-name`}
                           value={bentoName || ''}
                           onChange={(e) => onBentoNameChange(e.target.value)}
                           className="w-full bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 text-sm font-medium text-gray-800 focus:ring-2 focus:ring-violet-500/20 focus:border-violet-500 focus:outline-none transition-all"
@@ -329,10 +413,16 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                   {/* Profile */}
                   <section className="space-y-4">
                     <h3 className="text-xs font-bold text-gray-400 uppercase tracking-wider">Profile</h3>
-                    <div className="flex items-start gap-4">
+                    <div className="flex flex-col sm:flex-row items-start gap-4">
                       <div className="shrink-0">
                         <div className="w-16 h-16 rounded-2xl overflow-hidden bg-gray-100 ring-2 ring-white shadow-lg">
-                          <img src={profile.avatarUrl || AVATAR_PLACEHOLDER} alt="Avatar" className="w-full h-full object-cover" />
+                          {avatarSource(profile.avatarUrl) ? (
+                            <img src={profile.avatarUrl} alt="Avatar" className="w-full h-full object-cover" />
+                          ) : (
+                            <span className="grid h-full place-items-center text-xl font-bold text-violet-700">
+                              {Array.from(profile.name)[0]}
+                            </span>
+                          )}
                         </div>
                         <input
                           ref={avatarInputRef}
@@ -360,10 +450,11 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                         </div>
                       </div>
 
-                      <div className="flex-1 space-y-3">
+                      <div className="w-full min-w-0 sm:flex-1 space-y-3">
                         <div>
-                          <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-2">Name</label>
+                          <label htmlFor={`${settingsId}-name`} className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-2">Name</label>
                           <input
+                            id={`${settingsId}-name`}
                             value={profile.name}
                             onChange={(e) => setProfile({ ...profile, name: e.target.value })}
                             className="w-full bg-gray-50 border border-gray-200 rounded-xl p-3 focus:ring-2 focus:ring-black/5 focus:border-black focus:outline-none transition-all font-semibold text-gray-800"
@@ -371,9 +462,10 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                           />
                         </div>
                         <div>
-                          <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-2">Avatar URL</label>
+                          <label htmlFor={`${settingsId}-avatar`} className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-2">Avatar URL</label>
                           <input
-                            value={profile.avatarUrl || ''}
+                            id={`${settingsId}-avatar`}
+                            value={avatarSource(profile.avatarUrl)}
                             onChange={(e) => setProfile({ ...profile, avatarUrl: e.target.value })}
                             className="w-full bg-gray-50 border border-gray-200 rounded-xl p-3 focus:ring-2 focus:ring-black/5 focus:border-black focus:outline-none transition-all font-mono text-xs text-gray-700"
                             placeholder="/images/avatar.jpg or https://..."
@@ -381,8 +473,9 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                           <p className="text-[10px] text-gray-400 mt-1">Enter a path or URL instead of uploading to avoid base64 encoding</p>
                         </div>
                         <div>
-                          <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-2">Bio</label>
+                          <label htmlFor={`${settingsId}-bio`} className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-2">Bio</label>
                           <textarea
+                            id={`${settingsId}-bio`}
                             value={profile.bio}
                             onChange={(e) => setProfile({ ...profile, bio: e.target.value })}
                             className="w-full bg-gray-50 border border-gray-200 rounded-xl p-3 focus:ring-2 focus:ring-black/5 focus:border-black focus:outline-none transition-all font-medium text-gray-700 h-24 resize-none"
@@ -404,7 +497,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                       <button
                         type="button"
                         onClick={() => setProfile({ ...profile, showBranding: !(profile.showBranding !== false) })}
-                        className={`relative inline-flex h-7 w-12 items-center rounded-full transition-colors ${
+                        className={`relative inline-flex shrink-0 h-7 w-12 items-center rounded-full transition-colors ${
                           profile.showBranding !== false ? 'bg-gray-900' : 'bg-gray-200'
                         }`}
                         aria-pressed={profile.showBranding !== false}
@@ -427,7 +520,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                       <button
                         type="button"
                         onClick={() => setProfile({ ...profile, showSocialInHeader: !profile.showSocialInHeader })}
-                        className={`relative inline-flex h-7 w-12 items-center rounded-full transition-colors ${
+                        className={`relative inline-flex shrink-0 h-7 w-12 items-center rounded-full transition-colors ${
                           profile.showSocialInHeader ? 'bg-gray-900' : 'bg-gray-200'
                         }`}
                         aria-pressed={profile.showSocialInHeader}
@@ -451,7 +544,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                         <button
                           type="button"
                           onClick={() => setProfile({ ...profile, showFollowerCount: !profile.showFollowerCount })}
-                          className={`relative inline-flex h-7 w-12 items-center rounded-full transition-colors ${
+                          className={`relative inline-flex shrink-0 h-7 w-12 items-center rounded-full transition-colors ${
                             profile.showFollowerCount ? 'bg-gray-900' : 'bg-gray-200'
                           }`}
                           aria-pressed={profile.showFollowerCount}
@@ -473,7 +566,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
 
                     {/* Background Color */}
                     <div className="space-y-3">
-                      <label className="block text-sm font-medium text-gray-700">Background Color</label>
+                      <label htmlFor={`${settingsId}-color`} className="block text-sm font-medium text-gray-700">Background Color</label>
 
                       {/* Color picker + Hex input row */}
                       <div className="flex items-center gap-3">
@@ -481,6 +574,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                         <div className="relative">
                           <input
                             type="color"
+                            id={`${settingsId}-color`}
                             value={profile.backgroundColor || '#F7F7F7'}
                             onChange={(e) => setProfile({ ...profile, backgroundColor: e.target.value, backgroundImage: undefined })}
                             className="w-12 h-12 rounded-xl border-2 border-gray-200 cursor-pointer hover:border-violet-400 transition-colors"
@@ -489,11 +583,12 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                         </div>
 
                         {/* Hex input */}
-                        <div className="flex-1">
+                        <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2">
                             <span className="text-sm text-gray-400 font-mono">#</span>
                             <input
                               type="text"
+                              aria-label="Background color hex"
                               value={(profile.backgroundColor || '#F7F7F7').replace('#', '')}
                               onChange={(e) => {
                                 let val = e.target.value.replace(/[^0-9a-fA-F]/g, '').slice(0, 6);
@@ -502,7 +597,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                                 }
                               }}
                               placeholder="F7F7F7"
-                              className="flex-1 px-3 py-2 bg-gray-50 border border-gray-200 rounded-lg text-sm font-mono uppercase focus:ring-2 focus:ring-violet-500 focus:border-transparent"
+                              className="min-w-0 flex-1 px-3 py-2 bg-gray-50 border border-gray-200 rounded-lg text-sm font-mono uppercase focus:ring-2 focus:ring-violet-500 focus:border-transparent"
                               maxLength={6}
                             />
                           </div>
@@ -510,7 +605,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
 
                         {/* Preview swatch */}
                         <div
-                          className="w-12 h-12 rounded-xl border-2 border-gray-200 shadow-inner"
+                          className="shrink-0 w-12 h-12 rounded-xl border-2 border-gray-200 shadow-inner"
                           style={{ backgroundColor: profile.backgroundColor || '#F7F7F7' }}
                           title={profile.backgroundColor || '#F7F7F7'}
                         />
@@ -537,21 +632,23 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
 
                     {/* Background Image */}
                     <div className="space-y-2">
-                      <label className="block text-sm font-medium text-gray-700">Background Image</label>
+                      <label htmlFor={`${settingsId}-background`} className="block text-sm font-medium text-gray-700">Background Image</label>
                       <div className="flex gap-2">
                         <input
                           type="text"
+                          id={`${settingsId}-background`}
                           value={profile.backgroundImage || ''}
                           onChange={(e) => setProfile({ ...profile, backgroundImage: e.target.value || undefined })}
                           placeholder="https://example.com/image.jpg"
-                          className="flex-1 px-3 py-2 border border-gray-200 rounded-lg text-sm focus:ring-2 focus:ring-violet-500 focus:border-transparent"
+                          className="min-w-0 flex-1 px-3 py-2 border border-gray-200 rounded-lg text-sm focus:ring-2 focus:ring-violet-500 focus:border-transparent"
                         />
-                        <label className="px-3 py-2 bg-gray-100 hover:bg-gray-200 rounded-lg cursor-pointer transition-colors">
+                        <label className="relative px-3 py-2 bg-gray-100 hover:bg-gray-200 rounded-lg cursor-pointer transition-colors focus-within:ring-2 focus-within:ring-violet-500">
                           <Upload size={16} className="text-gray-600" />
                           <input
                             type="file"
                             accept="image/*"
-                            className="hidden"
+                            aria-label="Upload background image"
+                            className="sr-only"
                             onChange={(e) => {
                               const file = e.target.files?.[0];
                               if (file) {
@@ -586,13 +683,14 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                     {profile.backgroundImage && (
                       <div className="space-y-2">
                         <div className="flex justify-between items-center">
-                          <label className="block text-sm font-medium text-gray-700">Blur Amount</label>
+                          <label htmlFor={`${settingsId}-blur`} className="block text-sm font-medium text-gray-700">Blur Amount</label>
                           <span className="text-xs text-gray-400">{profile.backgroundBlur || 0}px</span>
                         </div>
                         <input
                           type="range"
                           min="0"
                           max="20"
+                          id={`${settingsId}-blur`}
                           value={profile.backgroundBlur || 0}
                           onChange={(e) => setProfile({ ...profile, backgroundBlur: parseInt(e.target.value) })}
                           className="w-full accent-violet-500"
@@ -609,6 +707,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="flex items-center justify-between">
                     <h3 className="text-xs font-bold text-gray-400 uppercase tracking-wider">Social Accounts</h3>
                     <button
+                      ref={addSocialRef}
                       type="button"
                       onClick={() => {
                         // Set newPlatform to first available platform not already added
@@ -644,7 +743,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                       return (
                         <div
                           key={account.platform}
-                          className="flex items-center gap-3 p-3 bg-white border border-gray-200 rounded-xl group"
+                          className="flex flex-wrap sm:flex-nowrap items-center gap-3 p-3 bg-white border border-gray-200 rounded-xl group"
                         >
                           <div className="w-9 h-9 rounded-lg bg-gray-100 flex items-center justify-center shrink-0">
                             {BrandIcon ? (
@@ -653,19 +752,21 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                               <FallbackIcon size={18} className="text-gray-600" />
                             )}
                           </div>
-                          <div className="flex-1 min-w-0">
+                          <div className="w-[calc(100%-3rem)] sm:w-auto sm:flex-1 min-w-0">
                             <p className="text-sm font-semibold text-gray-900">{option.label}</p>
                             <input
                               type="text"
+                              aria-label={`${option.label} handle`}
                               value={account.handle}
                               onChange={(e) => updateSocialHandle(account.platform, e.target.value)}
                               placeholder={option.placeholder}
-                              className="w-full text-xs text-gray-500 bg-transparent border-none p-0 focus:outline-none focus:ring-0"
+                              className="w-full text-xs text-gray-500 bg-transparent border-none p-0 focus:outline-none focus:ring-2 focus:ring-violet-500"
                             />
                           </div>
                           <div className="shrink-0 w-20">
                             <input
                               type="text"
+                              aria-label={`${option.label} followers`}
                               value={account.followerCount || ''}
                               onChange={(e) => updateFollowerCount(account.platform, e.target.value)}
                               placeholder="Followers"
@@ -689,7 +790,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                           <button
                             type="button"
                             onClick={() => removeSocialAccount(account.platform)}
-                            className="p-1.5 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-lg opacity-0 group-hover:opacity-100 transition-all"
+                            className="p-1.5 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-lg sm:opacity-0 group-hover:opacity-100 focus:opacity-100 transition-all"
                             aria-label={`Remove ${option.label}`}
                           >
                             <Trash2 size={14} />
@@ -702,9 +803,10 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                       <div className="p-3 bg-violet-50 border border-violet-200 rounded-xl space-y-3">
                         <div className="flex gap-2">
                           <select
+                            aria-label="Social platform"
                             value={newPlatform}
                             onChange={(e) => setNewPlatform(e.target.value as SocialPlatform)}
-                            className="flex-1 bg-white border border-gray-200 rounded-lg px-3 py-2 text-sm font-medium text-gray-800 focus:ring-2 focus:ring-violet-500/20 focus:border-violet-500 focus:outline-none"
+                            className="min-w-0 flex-1 bg-white border border-gray-200 rounded-lg px-3 py-2 text-sm font-medium text-gray-800 focus:ring-2 focus:ring-violet-500/20 focus:border-violet-500 focus:outline-none"
                           >
                             {SOCIAL_PLATFORM_OPTIONS.filter(
                               opt => !socialAccounts.some(acc => acc.platform === opt.id)
@@ -716,21 +818,23 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                           </select>
                         </div>
                         <input
+                          ref={newHandleRef}
                           type="text"
+                          aria-label="Social handle"
                           value={newHandle}
                           onChange={(e) => setNewHandle(e.target.value)}
                           placeholder={getSocialPlatformOption(newPlatform)?.placeholder || 'yourhandle'}
                           className="w-full bg-white border border-gray-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-violet-500/20 focus:border-violet-500 focus:outline-none"
-                          onKeyDown={(e) => e.key === 'Enter' && addSocialAccount()}
-                          autoFocus
+                          onKeyDown={(event) => {
+                            if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+                            event.preventDefault();
+                            addSocialAccount();
+                          }}
                         />
                         <div className="flex gap-2">
                           <button
                             type="button"
-                            onClick={() => {
-                              setIsAddingSocial(false);
-                              setNewHandle('');
-                            }}
+                            onClick={finishAddingSocial}
                             className="flex-1 py-2 bg-white border border-gray-200 text-gray-600 rounded-lg text-sm font-semibold hover:bg-gray-50 transition-colors"
                           >
                             Cancel
@@ -792,11 +896,12 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                   {/* Setup form */}
                   <div className="space-y-4">
                     <div>
-                      <label className="block text-xs font-semibold text-gray-600 mb-1.5">
+                      <label htmlFor={`${settingsId}-project-url`} className="block text-xs font-semibold text-gray-600 mb-1.5">
                         Supabase Project URL
                       </label>
                       <input
                         type="text"
+                        id={`${settingsId}-project-url`}
                         value={supabaseProjectUrl}
                         onChange={(e) => setSupabaseProjectUrl(e.target.value)}
                         placeholder="https://xxxxx.supabase.co"
@@ -805,11 +910,12 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
 
                     {import.meta.env.DEV && <div>
-                      <label className="block text-xs font-semibold text-gray-600 mb-1.5">
+                      <label htmlFor={`${settingsId}-password`} className="block text-xs font-semibold text-gray-600 mb-1.5">
                         Database Password
                       </label>
                       <input
                         type="password"
+                        id={`${settingsId}-password`}
                         value={supabaseDbPassword}
                         onChange={(e) => setSupabaseDbPassword(e.target.value)}
                         placeholder="Your Supabase DB password"
@@ -819,11 +925,12 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>}
 
                     <div>
-                      <label className="block text-xs font-semibold text-gray-600 mb-1.5">
+                      <label htmlFor={`${settingsId}-public-key`} className="block text-xs font-semibold text-gray-600 mb-1.5">
                         Publishable Key (anon public)
                       </label>
                       <input
                         type="text"
+                        id={`${settingsId}-public-key`}
                         value={supabaseAnonKey}
                         onChange={(e) => setSupabaseAnonKey(e.target.value)}
                         placeholder="eyJhbGciOiJIUzI1NiIs..."
@@ -865,7 +972,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
 
                   {/* Result */}
                   {setupResult && (
-                    <div className={`p-4 rounded-xl ${setupResult.ok ? 'bg-green-50 border border-green-200' : 'bg-red-50 border border-red-200'}`}>
+                    <div role="status" className={`p-4 rounded-xl ${setupResult.ok ? 'bg-green-50 border border-green-200' : 'bg-red-50 border border-red-200'}`}>
                       <div className="flex items-center gap-2 mb-2">
                         {setupResult.ok ? (
                           <CheckCircle size={18} className="text-green-600" />
@@ -913,7 +1020,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
               {/* JSON TAB */}
               {activeTab === 'json' && (
                 <section className="space-y-4">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <h3 className="text-xs font-bold text-gray-400 uppercase tracking-wider">Raw Configuration</h3>
                       <p className="text-xs text-gray-400 mt-1">Edit the JSON directly. Be careful!</p>
@@ -928,12 +1035,13 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
 
                   {jsonError && (
-                    <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-600">
+                    <div role="alert" className="p-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-600">
                       {jsonError}
                     </div>
                   )}
 
                   <textarea
+                    aria-label="Raw Configuration"
                     value={jsonText}
                     onChange={(e) => setJsonText(e.target.value)}
                     className="w-full h-[400px] bg-gray-900 text-green-400 font-mono text-xs p-4 rounded-xl border-0 focus:ring-2 focus:ring-violet-500 focus:outline-none resize-none"
@@ -953,8 +1061,10 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
 
             {/* Footer */}
-            <div className="p-6 pt-4 border-t border-gray-100">
+            <div className="shrink-0 p-2 sm:p-6 sm:pt-4 [@media(max-height:440px)]:py-1 border-t border-gray-100">
               <button
+                ref={footerRef}
+                type="button"
                 onClick={onClose}
                 className="w-full py-3 bg-gray-900 text-white rounded-xl font-bold hover:bg-black transition-colors shadow-sm"
               >

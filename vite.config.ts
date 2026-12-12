@@ -1,4 +1,5 @@
 import path from 'path';
+import { createRequire } from 'node:module';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -552,6 +553,28 @@ const openbentoSupabaseDevPlugin = (): Plugin => {
   };
 };
 
+// Static hosts such as GitHub Pages do not rewrite client-side routes to
+// the application entry. Reuse Vite's final HTML, including hashed asset URLs.
+function staticPages(): Plugin {
+  return {
+    name: 'openbento-static-pages',
+    apply: 'build',
+    enforce: 'post',
+    generateBundle: {
+      order: 'post',
+      handler(_, bundle) {
+        const entry = bundle['index.html'];
+        if (!entry || entry.type !== 'asset') this.error('The application entry is missing.');
+        for (const route of ['preview', 'analytics']) {
+          this.emitFile({ type: 'asset', fileName: route + '/index.html', source: entry.source });
+        }
+        const license = createRequire(import.meta.url).resolve('@fontsource-variable/inter/LICENSE');
+        this.emitFile({ type: 'asset', fileName: 'inter-LICENSE.txt', source: fs.readFileSync(license) });
+      },
+    },
+  };
+}
+
 export default defineConfig(() => {
     return {
       // Base URL pour GitHub Pages (utilise le nom du repo)
@@ -561,7 +584,7 @@ export default defineConfig(() => {
         host: '127.0.0.1',
         fs: { deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '**/.supabase-config.json'] },
       },
-      plugins: [react(), simpleSupabaseSetupPlugin(), openbentoSupabaseDevPlugin()],
+      plugins: [react(), staticPages(), simpleSupabaseSetupPlugin(), openbentoSupabaseDevPlugin()],
       resolve: {
         alias: {
           '@': path.resolve(__dirname, '.'),

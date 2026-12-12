@@ -1,220 +1,217 @@
-import React from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
-import { X, Circle, Square, RectangleHorizontal, Sun, Minus } from 'lucide-react';
+import React, { useId, useLayoutEffect, useRef, useState } from 'react';
+import { X, Circle, Square, RectangleHorizontal, Sun, Minus, UserRound } from 'lucide-react';
 import type { AvatarStyle } from '../types';
 
 type AvatarStyleModalProps = {
   isOpen: boolean;
   onClose: () => void;
   avatarUrl: string;
+  initial?: string;
   style: AvatarStyle;
   onStyleChange: (style: AvatarStyle) => void;
 };
 
-const DEFAULT_STYLE: AvatarStyle = {
-  shape: 'circle',
-  shadow: true,
-  border: true,
-  borderColor: '#ffffff',
-  borderWidth: 3,
-};
+const shapes = [
+  { value: 'circle', icon: Circle, label: 'Circle', radius: 'rounded-full' },
+  { value: 'rounded', icon: RectangleHorizontal, label: 'Rounded', radius: 'rounded-2xl' },
+  { value: 'square', icon: Square, label: 'Square', radius: 'rounded-none' },
+] as const;
 
-const AvatarStyleModal: React.FC<AvatarStyleModalProps> = ({
-  isOpen,
+const colors = [
+  ['White', '#ffffff'], ['Black', '#000000'], ['Indigo', '#6366f1'],
+  ['Pink', '#ec4899'], ['Emerald', '#10b981'], ['Amber', '#f59e0b'],
+];
+
+const focusStyle = 'focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-700';
+
+const StyleDialog = ({
   onClose,
   avatarUrl,
+  initial,
   style,
   onStyleChange,
-}) => {
-  const currentStyle = { ...DEFAULT_STYLE, ...style };
+}: Omit<AvatarStyleModalProps, 'isOpen'>) => {
+  const [draft, setDraft] = useState<AvatarStyle>(() => ({
+    ...style,
+    borderWidth: Math.min(32, Math.max(0, style.borderWidth ?? 3)),
+    borderColor: style.borderColor || '#ffffff',
+  }));
+  const titleId = useId();
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const applyRef = useRef<HTMLButtonElement>(null);
 
-  const getAvatarClasses = (s: AvatarStyle) => {
-    const classes: string[] = ['w-24', 'h-24', 'object-cover', 'transition-all', 'duration-200'];
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current!;
+    const opener = document.activeElement;
+    const overflow = document.body.style.overflow;
+    dialog.showModal();
+    document.body.style.overflow = 'hidden';
+    closeRef.current?.focus({ preventScroll: true });
+    return () => {
+      dialog.close();
+      document.body.style.overflow = overflow;
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true });
+    };
+  }, []);
 
-    // Shape
-    if (s.shape === 'circle') classes.push('rounded-full');
-    else if (s.shape === 'rounded') classes.push('rounded-2xl');
-    else classes.push('rounded-none');
-
-    // Shadow
-    if (s.shadow) classes.push('shadow-xl');
-
-    return classes.join(' ');
+  const update = (changes: Partial<AvatarStyle>) => {
+    setDraft(previous => ({ ...previous, ...changes }));
   };
 
-  const getAvatarStyle = (s: AvatarStyle): React.CSSProperties => {
-    const styles: React.CSSProperties = {};
-
-    if (s.border) {
-      styles.border = `${s.borderWidth || 3}px solid ${s.borderColor || '#ffffff'}`;
+  const handleTab = (event: React.KeyboardEvent<HTMLDialogElement>) => {
+    if (event.key !== 'Tab' || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.target === (event.shiftKey ? closeRef.current : applyRef.current)) {
+      event.preventDefault();
+      (event.shiftKey ? applyRef.current : closeRef.current)?.focus();
     }
-
-    return styles;
   };
 
-  const updateStyle = (updates: Partial<AvatarStyle>) => {
-    onStyleChange({ ...currentStyle, ...updates });
-  };
-
+  const radius = shapes.find(item => item.value === draft.shape)?.radius;
   return (
-    <AnimatePresence>
-      {isOpen && (
-        <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          className="fixed inset-0 z-[80] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
-          onClick={onClose}
-        >
-          <motion.div
-            initial={{ scale: 0.95, opacity: 0, y: 16 }}
-            animate={{ scale: 1, opacity: 1, y: 0 }}
-            exit={{ scale: 0.95, opacity: 0, y: 16 }}
-            onClick={(e) => e.stopPropagation()}
-            className="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden"
+    <dialog
+      ref={dialogRef}
+      aria-labelledby={titleId}
+      aria-modal="true"
+      onKeyDown={handleTab}
+      onCancel={event => {
+        event.preventDefault();
+        onClose();
+      }}
+      onClick={event => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+      className="m-auto max-h-[calc(100dvh-1rem)] w-[calc(100%-1rem)] max-w-md overflow-y-auto overscroll-contain rounded-2xl bg-white p-0 text-gray-900 shadow-2xl backdrop:bg-black/60"
+    >
+      <div className="flex max-h-[calc(100dvh-1rem)] min-w-0 flex-col">
+        <header className="flex shrink-0 items-center gap-3 border-b border-gray-100 bg-gray-50 p-3 sm:gap-4 sm:p-5">
+          <div
+            className={`grid size-20 shrink-0 place-items-center overflow-hidden bg-gray-200 text-3xl font-semibold text-gray-600 sm:size-24 ${radius} ${draft.shadow ? 'shadow-xl' : ''}`}
+            style={{ border: draft.border ? `${draft.borderWidth}px solid ${draft.borderColor}` : 'none' }}
           >
-            {/* Header */}
-            <div className="p-5 pb-4 flex justify-between items-start border-b border-gray-100">
-              <div>
-                <h2 className="text-lg font-bold text-gray-900">Photo Style</h2>
-                <p className="text-gray-500 text-sm mt-0.5">Customize appearance</p>
-              </div>
-              <button
-                onClick={onClose}
-                className="p-2 hover:bg-gray-100 rounded-full text-gray-500 transition-colors"
-              >
-                <X size={18} />
-              </button>
-            </div>
+            {avatarUrl.trim() ? (
+              <img src={avatarUrl} alt="Profile photo preview" className="h-full w-full object-cover" />
+            ) : (
+              initial || <UserRound aria-hidden size={32} />
+            )}
+          </div>
+          <div className="min-w-0 flex-1">
+            <h2 id={titleId} className="text-base font-bold sm:text-lg">Photo Style</h2>
+            <p className="text-sm text-gray-600">Live preview</p>
+          </div>
+          <button
+            ref={closeRef}
+            type="button"
+            onClick={onClose}
+            aria-label="Close photo style"
+            className={`rounded-full p-2 text-gray-600 hover:bg-gray-200 ${focusStyle}`}
+          >
+            <X aria-hidden size={20} />
+          </button>
+        </header>
 
-            {/* Preview */}
-            <div className="p-6 bg-gray-50 flex justify-center">
-              <div className="relative">
-                <img
-                  src={avatarUrl}
-                  alt="Preview"
-                  className={getAvatarClasses(currentStyle)}
-                  style={getAvatarStyle(currentStyle)}
-                />
-              </div>
-            </div>
-
-            {/* Options */}
-            <div className="p-5 space-y-5">
-              {/* Shape */}
-              <div>
-                <label className="block text-xs font-bold text-gray-400 uppercase tracking-wider mb-3">
-                  Shape
-                </label>
-                <div className="flex gap-2">
-                  {[
-                    { value: 'circle', icon: Circle, label: 'Circle' },
-                    { value: 'rounded', icon: RectangleHorizontal, label: 'Rounded' },
-                    { value: 'square', icon: Square, label: 'Square' },
-                  ].map(({ value, icon: Icon, label }) => (
-                    <button
-                      key={value}
-                      onClick={() => updateStyle({ shape: value as AvatarStyle['shape'] })}
-                      className={`flex-1 flex flex-col items-center gap-2 p-3 rounded-xl border-2 transition-all ${
-                        currentStyle.shape === value
-                          ? 'border-violet-500 bg-violet-50 text-violet-700'
-                          : 'border-gray-200 hover:border-gray-300 text-gray-600'
-                      }`}
-                    >
-                      <Icon size={20} />
-                      <span className="text-xs font-semibold">{label}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* Shadow */}
-              <div className="flex items-center justify-between p-3 bg-gray-50 rounded-xl">
-                <div className="flex items-center gap-3">
-                  <Sun size={18} className="text-gray-500" />
-                  <span className="text-sm font-semibold text-gray-700">Drop shadow</span>
-                </div>
+        <div className="min-h-24 space-y-4 overflow-y-auto overscroll-contain p-4 sm:p-5">
+          <fieldset className="min-w-0">
+            <legend className="mb-2 text-xs font-bold uppercase tracking-wider text-gray-600">Shape</legend>
+            <div className="grid grid-cols-3 gap-2">
+              {shapes.map(({ value, icon: Icon, label }) => (
                 <button
-                  onClick={() => updateStyle({ shadow: !currentStyle.shadow })}
-                  className={`relative w-11 h-6 rounded-full transition-colors ${
-                    currentStyle.shadow ? 'bg-violet-500' : 'bg-gray-300'
+                  key={value}
+                  type="button"
+                  aria-pressed={draft.shape === value}
+                  onClick={() => update({ shape: value })}
+                  className={`flex min-w-0 flex-col items-center gap-1 rounded-xl border-2 px-1 py-3 text-xs font-semibold transition-colors ${focusStyle} ${
+                    draft.shape === value
+                      ? 'border-violet-500 bg-violet-50 text-violet-700'
+                      : 'border-gray-200 text-gray-600 hover:border-gray-300'
                   }`}
                 >
-                  <span
-                    className={`absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full transition-transform shadow-sm ${
-                      currentStyle.shadow ? 'translate-x-5' : ''
-                    }`}
-                  />
+                  <Icon aria-hidden size={20} />
+                  {label}
                 </button>
-              </div>
+              ))}
+            </div>
+          </fieldset>
 
-              {/* Border */}
-              <div className="space-y-3">
-                <div className="flex items-center justify-between p-3 bg-gray-50 rounded-xl">
-                  <div className="flex items-center gap-3">
-                    <Minus size={18} className="text-gray-500" />
-                    <span className="text-sm font-semibold text-gray-700">Border</span>
-                  </div>
-                  <button
-                    onClick={() => updateStyle({ border: !currentStyle.border })}
-                    className={`relative w-11 h-6 rounded-full transition-colors ${
-                      currentStyle.border ? 'bg-violet-500' : 'bg-gray-300'
-                    }`}
-                  >
-                    <span
-                      className={`absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full transition-transform shadow-sm ${
-                        currentStyle.border ? 'translate-x-5' : ''
-                      }`}
+          {([
+            { key: 'shadow', label: 'Drop shadow', icon: Sun },
+            { key: 'border', label: 'Border', icon: Minus },
+          ] as const).map(({ key, label, icon: Icon }) => (
+            <button
+              type="button"
+              key={key}
+              role="switch"
+              aria-checked={draft[key]}
+              onClick={() => update({ [key]: !draft[key] })}
+              className={`flex w-full items-center gap-3 rounded-xl bg-gray-50 p-3 text-sm font-semibold text-gray-700 hover:bg-gray-100 ${focusStyle}`}
+            >
+              <Icon aria-hidden size={18} className="text-gray-500" />
+              {label}
+              <span aria-hidden className={`ml-auto h-6 w-11 shrink-0 rounded-full p-0.5 ${draft[key] ? 'bg-violet-600' : 'bg-gray-400'}`}>
+                <span className={`block size-5 rounded-full bg-white shadow-sm transition-transform motion-reduce:transition-none ${draft[key] ? 'translate-x-5' : ''}`} />
+              </span>
+            </button>
+          ))}
+
+          {draft.border && (
+            <>
+              <fieldset className="min-w-0">
+                <legend className="mb-2 text-sm font-semibold text-gray-700">Border color</legend>
+                <div className="flex flex-wrap gap-2 p-1">
+                  {colors.map(([name, color]) => (
+                    <button
+                      key={color}
+                      type="button"
+                      aria-label={name}
+                      title={name}
+                      aria-pressed={draft.borderColor?.toLowerCase() === color}
+                      onClick={() => update({ borderColor: color })}
+                      className={`size-8 rounded-full border border-gray-300 aria-pressed:ring-2 aria-pressed:ring-violet-600 aria-pressed:ring-offset-2 ${focusStyle}`}
+                      style={{ backgroundColor: color }}
                     />
-                  </button>
+                  ))}
                 </div>
+              </fieldset>
+              <label className="block text-sm font-semibold text-gray-700">
+                Border width
+                <span aria-hidden className="float-right tabular-nums">{draft.borderWidth} px</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={32}
+                  value={draft.borderWidth}
+                  aria-valuetext={`${draft.borderWidth} pixels`}
+                  onChange={event => update({ borderWidth: event.target.valueAsNumber })}
+                  className={`mt-1 block h-8 w-full accent-violet-600 ${focusStyle}`}
+                />
+              </label>
+            </>
+          )}
+        </div>
 
-                {/* Border options (visible when border is enabled) */}
-                {currentStyle.border && (
-                  <motion.div
-                    initial={{ opacity: 0, height: 0 }}
-                    animate={{ opacity: 1, height: 'auto' }}
-                    exit={{ opacity: 0, height: 0 }}
-                    className="pl-4 space-y-3"
-                  >
-                    {/* Border color */}
-                    <div className="flex items-center gap-3">
-                      <span className="text-xs font-medium text-gray-500 w-16">Color</span>
-                      <div className="flex gap-2">
-                        {['#ffffff', '#000000', '#6366f1', '#ec4899', '#10b981', '#f59e0b'].map((color) => (
-                          <button
-                            key={color}
-                            onClick={() => updateStyle({ borderColor: color })}
-                            className={`w-7 h-7 rounded-full border-2 transition-all ${
-                              currentStyle.borderColor === color
-                                ? 'ring-2 ring-violet-500 ring-offset-2'
-                                : 'border-gray-200'
-                            }`}
-                            style={{ backgroundColor: color }}
-                          />
-                        ))}
-                      </div>
-                    </div>
-
-                  </motion.div>
-                )}
-              </div>
-            </div>
-
-            {/* Footer */}
-            <div className="p-5 pt-3 border-t border-gray-100">
-              <button
-                onClick={onClose}
-                className="w-full py-2.5 bg-gray-900 text-white rounded-xl font-bold hover:bg-black transition-colors"
-              >
-                Apply
-              </button>
-            </div>
-          </motion.div>
-        </motion.div>
-      )}
-    </AnimatePresence>
+        <footer className="flex shrink-0 gap-2 border-t border-gray-100 p-3 sm:p-4">
+          <button type="button" onClick={onClose} className={`rounded-xl px-4 py-2.5 font-semibold text-gray-700 hover:bg-gray-100 ${focusStyle}`}>
+            Cancel
+          </button>
+          <button
+            ref={applyRef}
+            type="button"
+            onClick={() => {
+              onStyleChange(draft);
+              onClose();
+            }}
+            className={`flex-1 rounded-xl bg-gray-900 py-2.5 font-bold text-white hover:bg-black ${focusStyle}`}
+          >
+            Apply
+          </button>
+        </footer>
+      </div>
+    </dialog>
   );
 };
+
+// Mount a fresh draft for each edit, even if the parent recreates its style object.
+const AvatarStyleModal = ({ isOpen, ...props }: AvatarStyleModalProps) =>
+  isOpen ? <StyleDialog {...props} /> : null;
 
 export default AvatarStyleModal;

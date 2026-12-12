@@ -1,13 +1,18 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { SiteData, UserProfile, BlockData, BlockType, SavedBento, AvatarStyle } from '../types';
+import { UserProfile, BlockData, BlockType, SavedBento, AvatarStyle } from '../types';
 import Block from './Block';
+import { avatarSource } from '../constants';
+import {
+  GRID_COLS, MAX_GRID_ROW, clamp, byPosition, migrateBlocksToNewGrid, blocksOverlap, getOccupiedCells,
+  findNextAvailablePosition, ensureBlocksHavePositions, resizeBlockAndResolve, reflowGrid, resolveOverlaps,
+} from '../services/grid';
+import GridGaps from './GridGaps';
 import EditorSidebar from './EditorSidebar';
 import ProfileDropdown from './ProfileDropdown';
 import ImageCropModal from './ImageCropModal';
 import AvatarStyleModal from './AvatarStyleModal';
-import { projectRefFromUrl } from '../services/analytics';
 import type { ExportDeploymentTarget } from '../services/exportService';
-import { initializeApp, updateBentoData, setActiveBentoId, downloadBentoJSON, loadBentoFromFile, GRID_VERSION } from '../services/storageService';
+import { initializeApp, saveBentoEdits, importBentoFromJSON, setActiveBentoId, downloadBentoJSON, loadBentoFromFile, GRID_VERSION } from '../services/storageService';
 import { getSocialPlatformOption, buildSocialUrl, formatFollowerCount } from '../socialPlatforms';
 import { Download, Layout, Share2, X, Check, Plus, Eye, Smartphone, Monitor, Home, Globe, BarChart3, RefreshCw, AlertTriangle, Settings, Upload, FileDown, Camera, Pencil, Palette } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
@@ -17,12 +22,6 @@ const SettingsModal = React.lazy(() => import('./SettingsModal'));
 interface BuilderProps {
   onBack?: () => void;
 }
-
-const GRID_COLS = 9; // 9 columns for finer control (allows small social icons)
-const GRID_MAX_SEARCH_ROWS = 200;
-const MAX_ROW_SPAN = 50; // Allow tall blocks for scrollable content
-
-const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 
 type DragSession = {
   startPointerX: number;
@@ -35,282 +34,6 @@ type DragSession = {
   cellHeight: number;
 };
 
-// Migrate blocks from old 3-col grid to new 9-col grid
-// Old blocks had colSpan 1-3, new blocks use colSpan 1-9
-// Regular blocks (not SOCIAL_ICON) should take 3x3 cells minimum
-const migrateBlocksToNewGrid = (blocks: BlockData[]): BlockData[] => {
-  const needsMigration = blocks.some(b => {
-    // SOCIAL_ICON and SPACER with 9 cols are already new format
-    if (b.type === BlockType.SOCIAL_ICON) return false;
-    if (b.type === BlockType.SPACER && b.colSpan === 9) return false;
-    // If colSpan is 1, 2, or 3 for a regular block, it's old format
-    // New format regular blocks have colSpan of 3, 6, or 9
-    return b.colSpan <= 3 && b.rowSpan <= 3;
-  });
-
-  if (!needsMigration) return blocks;
-
-  return blocks.map(block => {
-    // Skip new-format blocks
-    if (block.type === BlockType.SOCIAL_ICON) return block;
-    if (block.type === BlockType.SPACER && block.colSpan === 9) return block;
-
-    // Migrate old format: multiply dimensions by 3
-    const newColSpan = Math.min(block.colSpan * 3, 9);
-    const newRowSpan = Math.min(block.rowSpan * 3, MAX_ROW_SPAN);
-
-    // Migrate positions: multiply by 3 and adjust for 1-based indexing
-    const newGridColumn = block.gridColumn !== undefined
-      ? (block.gridColumn - 1) * 3 + 1
-      : undefined;
-    const newGridRow = block.gridRow !== undefined
-      ? (block.gridRow - 1) * 3 + 1
-      : undefined;
-
-    return {
-      ...block,
-      colSpan: newColSpan,
-      rowSpan: newRowSpan,
-      gridColumn: newGridColumn,
-      gridRow: newGridRow,
-    };
-  });
-};
-
-const blocksOverlap = (a: BlockData, b: BlockData) => {
-  if (a.gridColumn === undefined || a.gridRow === undefined || b.gridColumn === undefined || b.gridRow === undefined) return false;
-
-  const aCols = Math.min(a.colSpan, GRID_COLS);
-  const bCols = Math.min(b.colSpan, GRID_COLS);
-
-  const aRight = a.gridColumn + aCols;
-  const aBottom = a.gridRow + a.rowSpan;
-  const bRight = b.gridColumn + bCols;
-  const bBottom = b.gridRow + b.rowSpan;
-
-  return !(aRight <= b.gridColumn || a.gridColumn >= bRight || aBottom <= b.gridRow || a.gridRow >= bBottom);
-};
-
-const getOccupiedCells = (blocks: BlockData[], excludeIds: string[] = []) => {
-  const cells = new Set<string>();
-  for (const block of blocks) {
-    if (excludeIds.includes(block.id)) continue;
-    if (block.gridColumn === undefined || block.gridRow === undefined) continue;
-
-    const cols = Math.min(block.colSpan, GRID_COLS);
-    for (let c = block.gridColumn; c < block.gridColumn + cols; c++) {
-      for (let r = block.gridRow; r < block.gridRow + block.rowSpan; r++) {
-        cells.add(`${c}-${r}`);
-      }
-    }
-  }
-  return cells;
-};
-
-const findNextAvailablePosition = (block: BlockData, occupiedCells: Set<string>, startRow = 1) => {
-  const neededCols = Math.min(block.colSpan, GRID_COLS);
-  const fromRow = Math.max(1, startRow);
-
-  const scan = (rowStart: number, rowEnd: number) => {
-    for (let row = rowStart; row <= rowEnd; row++) {
-      for (let col = 1; col <= GRID_COLS - neededCols + 1; col++) {
-        let canPlace = true;
-        for (let c = col; c < col + neededCols && canPlace; c++) {
-          for (let r = row; r < row + block.rowSpan && canPlace; r++) {
-            if (occupiedCells.has(`${c}-${r}`)) canPlace = false;
-          }
-        }
-        if (canPlace) return { col, row };
-      }
-    }
-    return null;
-  };
-
-  const forward = scan(fromRow, GRID_MAX_SEARCH_ROWS);
-  if (forward) return forward;
-
-  const wrap = scan(1, fromRow - 1);
-  if (wrap) return wrap;
-
-  return { col: 1, row: GRID_MAX_SEARCH_ROWS + 1 };
-};
-
-const ensureBlocksHavePositions = (blocks: BlockData[]) => {
-  let didChange = false;
-
-  const hasMissing = blocks.some((b) => b.gridColumn === undefined || b.gridRow === undefined);
-  const needsClamp = blocks.some((b) => {
-    if (b.gridColumn === undefined) return false;
-    const col = clamp(b.gridColumn, 1, GRID_COLS);
-    const colSpan = clamp(b.colSpan, 1, GRID_COLS);
-    return col !== b.gridColumn || colSpan !== b.colSpan || col + colSpan - 1 > GRID_COLS;
-  });
-
-  if (!hasMissing && !needsClamp) return blocks;
-
-  const occupiedCells = new Set<string>();
-
-  const markOccupied = (block: BlockData) => {
-    if (block.gridColumn === undefined || block.gridRow === undefined) return;
-    const cols = Math.min(block.colSpan, GRID_COLS);
-    for (let c = block.gridColumn; c < block.gridColumn + cols; c++) {
-      for (let r = block.gridRow; r < block.gridRow + block.rowSpan; r++) {
-        occupiedCells.add(`${c}-${r}`);
-      }
-    }
-  };
-
-  // First pass: normalize existing positioned blocks and mark occupancy.
-  const normalized = blocks.map((block) => {
-    if (block.gridColumn === undefined || block.gridRow === undefined) return block;
-
-    const nextGridColumn = clamp(block.gridColumn, 1, GRID_COLS);
-    const nextGridRow = Math.max(1, block.gridRow);
-    const nextColSpanRaw = clamp(block.colSpan, 1, GRID_COLS);
-    const nextColSpan = Math.min(nextColSpanRaw, GRID_COLS - nextGridColumn + 1);
-    const nextRowSpan = clamp(block.rowSpan, 1, MAX_ROW_SPAN);
-
-    const changed =
-      nextGridColumn !== block.gridColumn ||
-      nextGridRow !== block.gridRow ||
-      nextColSpan !== block.colSpan ||
-      nextRowSpan !== block.rowSpan;
-
-    const nextBlock = changed
-      ? { ...block, gridColumn: nextGridColumn, gridRow: nextGridRow, colSpan: nextColSpan, rowSpan: nextRowSpan }
-      : block;
-
-    if (changed) didChange = true;
-    markOccupied(nextBlock);
-    return nextBlock;
-  });
-
-  // Second pass: place missing blocks.
-  const placed = normalized.map((block) => {
-    if (block.gridColumn !== undefined && block.gridRow !== undefined) return block;
-
-    const nextColSpanRaw = clamp(block.colSpan, 1, GRID_COLS);
-    const nextColSpan = nextColSpanRaw;
-    const nextRowSpan = clamp(block.rowSpan, 1, MAX_ROW_SPAN);
-
-    const neededCols = Math.min(nextColSpan, GRID_COLS);
-
-    let found: { col: number; row: number } | null = null;
-    for (let row = 1; row <= GRID_MAX_SEARCH_ROWS && !found; row++) {
-      for (let col = 1; col <= GRID_COLS - neededCols + 1 && !found; col++) {
-        let canPlace = true;
-        for (let c = col; c < col + neededCols && canPlace; c++) {
-          for (let r = row; r < row + nextRowSpan && canPlace; r++) {
-            if (occupiedCells.has(`${c}-${r}`)) canPlace = false;
-          }
-        }
-        if (canPlace) found = { col, row };
-      }
-    }
-
-    const pos = found ?? { col: 1, row: GRID_MAX_SEARCH_ROWS + 1 };
-    const nextBlock = { ...block, gridColumn: pos.col, gridRow: pos.row, colSpan: nextColSpan, rowSpan: nextRowSpan };
-    markOccupied(nextBlock);
-    didChange = true;
-    return nextBlock;
-  });
-
-  return didChange ? placed : blocks;
-};
-
-const resizeBlockAndResolve = (blocks: BlockData[], blockId: string, requestedColSpan: number, requestedRowSpan: number) => {
-  const target = blocks.find((b) => b.id === blockId);
-  if (!target || target.gridColumn === undefined || target.gridRow === undefined) return blocks;
-
-  // Clamp to grid bounds (9 cols, unlimited rows)
-  const colSpan = clamp(requestedColSpan, 1, Math.min(GRID_COLS - target.gridColumn + 1, GRID_COLS));
-  const rowSpan = clamp(requestedRowSpan, 1, MAX_ROW_SPAN);
-
-  if (colSpan === target.colSpan && rowSpan === target.rowSpan) return blocks;
-
-  const resized = { ...target, colSpan, rowSpan };
-  // Move resized block to end of array (appears on top)
-  const nextBlocks = [...blocks.filter((b) => b.id !== blockId), resized];
-
-  return nextBlocks;
-};
-
-// Reflow grid: clear all positions and re-place blocks in order (compacts the grid)
-const reflowGrid = (blocks: BlockData[]): BlockData[] => {
-  if (blocks.length === 0) return blocks;
-
-  // Sort blocks by their current position (row first, then column)
-  const sorted = [...blocks].sort((a, b) => {
-    const aRow = a.gridRow ?? 999;
-    const bRow = b.gridRow ?? 999;
-    if (aRow !== bRow) return aRow - bRow;
-    const aCol = a.gridColumn ?? 999;
-    const bCol = b.gridColumn ?? 999;
-    return aCol - bCol;
-  });
-
-  // Clear all positions and re-place using auto-placement
-  const cleared = sorted.map(b => ({ ...b, gridColumn: undefined, gridRow: undefined }));
-
-  // Use ensureBlocksHavePositions to re-place all blocks
-  return ensureBlocksHavePositions(cleared as BlockData[]);
-};
-
-// Resolve overlaps: check all blocks and move any that overlap
-const resolveOverlaps = (blocks: BlockData[]): BlockData[] => {
-  if (blocks.length === 0) return blocks;
-
-  // Sort by position to maintain visual order
-  const sorted = [...blocks].sort((a, b) => {
-    const aRow = a.gridRow ?? 999;
-    const bRow = b.gridRow ?? 999;
-    if (aRow !== bRow) return aRow - bRow;
-    const aCol = a.gridColumn ?? 999;
-    const bCol = b.gridColumn ?? 999;
-    return aCol - bCol;
-  });
-
-  const result: BlockData[] = [];
-  const occupiedCells = new Set<string>();
-
-  const markOccupied = (block: BlockData) => {
-    if (block.gridColumn === undefined || block.gridRow === undefined) return;
-    const cols = Math.min(block.colSpan, GRID_COLS);
-    for (let c = block.gridColumn; c < block.gridColumn + cols; c++) {
-      for (let r = block.gridRow; r < block.gridRow + block.rowSpan; r++) {
-        occupiedCells.add(`${c}-${r}`);
-      }
-    }
-  };
-
-  const hasOverlap = (block: BlockData): boolean => {
-    if (block.gridColumn === undefined || block.gridRow === undefined) return false;
-    const cols = Math.min(block.colSpan, GRID_COLS);
-    for (let c = block.gridColumn; c < block.gridColumn + cols; c++) {
-      for (let r = block.gridRow; r < block.gridRow + block.rowSpan; r++) {
-        if (occupiedCells.has(`${c}-${r}`)) return true;
-      }
-    }
-    return false;
-  };
-
-  for (const block of sorted) {
-    if (block.gridColumn === undefined || block.gridRow === undefined || hasOverlap(block)) {
-      // Find new position for this block
-      const pos = findNextAvailablePosition(block, occupiedCells, 1);
-      const movedBlock = { ...block, gridColumn: pos.col, gridRow: pos.row };
-      markOccupied(movedBlock);
-      result.push(movedBlock);
-    } else {
-      // No overlap, keep position
-      markOccupied(block);
-      result.push(block);
-    }
-  }
-
-  return result;
-};
-
 const Builder: React.FC<BuilderProps> = ({ onBack }) => {
   // Load initial data from localStorage
   const [activeBento, setActiveBento] = useState<SavedBento | null>(null);
@@ -318,9 +41,24 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
   const [blocks, setBlocks] = useState<BlockData[]>([]);
   const [gridVersion, setGridVersion] = useState<number>(GRID_VERSION);
   const [editingBlockId, setEditingBlockId] = useState<string | null>(null);
-  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  const [isSidebarOpen, setIsSidebarOpen] = useState(false);
+  const [stacked, setStacked] = useState(() => window.matchMedia('(width < 768px)').matches);
+  const pendingCell = useRef<{ col: number; row: number } | null>(null);
+  const importInput = useRef<HTMLInputElement>(null);
+  const deployDialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const query = window.matchMedia('(width < 768px)');
+    const sync = () => setStacked(query.matches);
+    query.addEventListener('change', sync);
+    return () => query.removeEventListener('change', sync);
+  }, []);
   const [showDeployModal, setShowDeployModal] = useState(false);
-  const [showAnalyticsModal, setShowAnalyticsModal] = useState(false);
+  useEffect(() => {
+    if (!showDeployModal || !deployDialog.current) return;
+    const dialog = deployDialog.current;
+    dialog.showModal();
+    return () => dialog.close();
+  }, [showDeployModal]);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showAvatarCropModal, setShowAvatarCropModal] = useState(false);
   const [showAvatarStyleModal, setShowAvatarStyleModal] = useState(false);
@@ -350,27 +88,14 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
   const [isExporting, setIsExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
 
-  const [analyticsDays, setAnalyticsDays] = useState<number>(30);
-  const [analyticsAdminToken, setAnalyticsAdminToken] = useState('');
-  const [analyticsData, setAnalyticsData] = useState<any>(null);
-  const [analyticsError, setAnalyticsError] = useState<string | null>(null);
-  const [isLoadingAnalytics, setIsLoadingAnalytics] = useState(false);
-  const [supabaseSetupMode, setSupabaseSetupMode] = useState<'existing' | 'create'>('existing');
-  const [supabaseSetupProjectRef, setSupabaseSetupProjectRef] = useState('');
-  const [supabaseSetupDbPassword, setSupabaseSetupDbPassword] = useState('');
-  const [supabaseSetupProjectName, setSupabaseSetupProjectName] = useState('');
-  const [supabaseSetupRegion, setSupabaseSetupRegion] = useState('eu-west-1');
-  const [supabaseSetupOpen, setSupabaseSetupOpen] = useState(false);
-  const [supabaseSetupRunning, setSupabaseSetupRunning] = useState(false);
-  const [supabaseSetupError, setSupabaseSetupError] = useState<string | null>(null);
-  const [supabaseSetupResult, setSupabaseSetupResult] = useState<any>(null);
-  
   const [draggedBlockId, setDraggedBlockId] = useState<string | null>(null);
   const [dragOverBlockId, setDragOverBlockId] = useState<string | null>(null);
   const [dragOverSlotIndex, setDragOverSlotIndex] = useState<number | null>(null);
   const [resizingBlockId, setResizingBlockId] = useState<string | null>(null);
   const [extraRows, setExtraRows] = useState(0); // Extra rows added by user
-  const [saveStatus, setSaveStatus] = useState<'idle' | 'saved' | 'error'>('idle');
+  const [saveStatus, setSaveStatus] = useState<'idle' | 'saved' | 'error' | 'conflict'>('idle');
+  const [saveAttempt, setSaveAttempt] = useState(0);
+  const unsaved = saveStatus === 'error' || saveStatus === 'conflict';
   const lastSaved = useRef<SavedBento | null>(null);
 
   const gridRef = useRef<HTMLElement | null>(null);
@@ -395,6 +120,10 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
   const handleBentoChange = useCallback((bento: SavedBento) => {
     const { gridVersion: version = GRID_VERSION, blocks } = bento.data;
     const migrated = version < GRID_VERSION ? migrateBlocksToNewGrid(blocks) : blocks;
+    pendingCell.current = null;
+    setExtraRows(0);
+    setIsSidebarOpen(false);
+    setEditingField(null);
     lastSaved.current = bento;
     setActiveBentoId(bento.id);
     setActiveBento(bento);
@@ -419,18 +148,41 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
   useEffect(() => {
     if (!activeBento || !profile) return;
     const saved = lastSaved.current;
-    if (saved?.id === activeBento.id && saved.name === activeBento.name &&
-        saved.data.profile === profile && saved.data.blocks === blocks && saved.data.gridVersion === gridVersion) return;
-    const data = { profile, blocks, gridVersion };
-    if (!updateBentoData(activeBento.id, data, activeBento.name)) {
-      setSaveStatus('error');
+    if (!saved || saved.id !== activeBento.id) return;
+    if (saved.name === activeBento.name && saved.data.profile === profile &&
+        saved.data.blocks === blocks && saved.data.gridVersion === gridVersion) {
+      setSaveStatus('idle');
       return;
     }
-    lastSaved.current = { ...activeBento, data };
+    const result = saveBentoEdits(saved, { profile, blocks, gridVersion }, activeBento.name);
+    if (typeof result === 'string') {
+      setSaveStatus(result);
+      return;
+    }
+    lastSaved.current = result;
     setSaveStatus('saved');
     const timer = window.setTimeout(() => setSaveStatus('idle'), 1500);
     return () => window.clearTimeout(timer);
-  }, [activeBento, profile, blocks, gridVersion]);
+  }, [activeBento, profile, blocks, gridVersion, saveAttempt]);
+
+  useEffect(() => {
+    if (!unsaved || !activeBento) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [unsaved, activeBento]);
+
+  const saveCopy = () => {
+    if (!activeBento || !profile) return;
+    try {
+      handleBentoChange(importBentoFromJSON({ name: activeBento.name + ' (copy)', profile, blocks, gridVersion }));
+    } catch (error) {
+      alert(error instanceof Error ? error.message : 'Could not save a copy. Download JSON instead.');
+    }
+  };
 
   const handleSetProfile = useCallback((newProfile: UserProfile | ((prev: UserProfile) => UserProfile)) => {
     setProfile(prev => typeof newProfile === 'function' ? newProfile(prev!) : newProfile);
@@ -444,18 +196,9 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
   }, []);
 
   const addBlock = (type: BlockType) => {
-    // Check for pending position from grid cell click
-    let gridPosition: { col?: number; row?: number } = {};
-    const pendingPosition = sessionStorage.getItem('pendingBlockPosition');
-    if (pendingPosition) {
-      try {
-        const { col, row } = JSON.parse(pendingPosition);
-        gridPosition = { col, row };
-      } catch (e) {
-        // ignore
-      }
-      sessionStorage.removeItem('pendingBlockPosition');
-    }
+    // This placement belongs to one open editor, never another profile or tab.
+    const gridPosition = pendingCell.current ?? { col: undefined, row: undefined };
+    pendingCell.current = null;
 
     // Calculate spans based on block type
     // Regular blocks: 3x3 cells on 9-col grid (equivalent to 1x1 on old 3-col grid)
@@ -512,6 +255,7 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
   };
 
   const handleExport = () => {
+    closeSidebar();
     setHasDownloadedExport(false);
     setExportError(null);
     setShowDeployModal(true);
@@ -558,17 +302,10 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
     e.target.value = '';
   };
 
-  // Get avatar style classes
-  const getAvatarClasses = (style?: AvatarStyle) => {
-    const s = style || { shape: 'rounded', shadow: true, border: true };
-    const classes: string[] = ['w-full', 'h-full', 'object-cover', 'transition-transform', 'duration-500', 'group-hover:scale-110'];
-    return classes.join(' ');
-  };
-
   // Get avatar container classes based on style
   const getAvatarContainerClasses = (style?: AvatarStyle) => {
     const s = style || { shape: 'rounded', shadow: true, border: true };
-    const classes: string[] = ['w-40', 'h-40', 'overflow-hidden', 'relative', 'z-10', 'bg-gray-100'];
+    const classes: string[] = ['w-24', 'h-24', 'lg:w-40', 'lg:h-40', 'overflow-hidden', 'relative', 'z-10', 'bg-gray-100'];
 
     // Shape
     if (s.shape === 'circle') classes.push('rounded-full');
@@ -587,7 +324,7 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
     const styles: React.CSSProperties = {};
 
     if (s.border) {
-      styles.border = `${s.borderWidth || 4}px solid ${s.borderColor || '#ffffff'}`;
+      styles.border = `${s.borderWidth ?? 4}px solid ${s.borderColor || '#ffffff'}`;
     }
 
     return styles;
@@ -670,155 +407,6 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
     }
   }, [profile, blocks, activeBento?.id, deployTarget]);
 
-  const fetchAnalytics = useCallback(async () => {
-    if (!profile) return;
-
-    const supabaseUrl = profile.analytics?.supabaseUrl?.trim().replace(/\/+$/, '') || '';
-    if (!projectRefFromUrl(supabaseUrl)) {
-      setAnalyticsError('Set your Supabase URL in Analytics settings.');
-      return;
-    }
-
-    if (!activeBento?.id) {
-      setAnalyticsError('Missing siteId (active bento).');
-      return;
-    }
-
-    if (!analyticsAdminToken.trim()) {
-      setAnalyticsError('Enter your admin token to view analytics.');
-      return;
-    }
-
-    setIsLoadingAnalytics(true);
-    setAnalyticsError(null);
-
-    try {
-      const endpoint = `${supabaseUrl}/functions/v1/openbento-analytics-admin?siteId=${encodeURIComponent(activeBento.id)}&days=${encodeURIComponent(String(analyticsDays))}`;
-      const res = await fetch(endpoint, {
-        headers: {
-          'x-openbento-admin-token': analyticsAdminToken.trim(),
-        },
-      });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        const message = typeof json?.error === 'string' ? json.error : 'Failed to load analytics.';
-        throw new Error(message);
-      }
-      setAnalyticsData(json);
-    } catch (e) {
-      const message = e instanceof Error ? e.message : 'Failed to load analytics.';
-      setAnalyticsError(message);
-      setAnalyticsData(null);
-    } finally {
-      setIsLoadingAnalytics(false);
-    }
-  }, [profile, activeBento?.id, analyticsAdminToken, analyticsDays]);
-
-  const inferProjectRefFromSupabaseUrl = useCallback((value: string) => projectRefFromUrl(value) ?? '', []);
-
-  useEffect(() => {
-    if (!showAnalyticsModal) return;
-    const url = profile?.analytics?.supabaseUrl?.trim() || '';
-    const ref = url ? inferProjectRefFromSupabaseUrl(url) : '';
-    if (ref) setSupabaseSetupProjectRef((prev) => prev || ref);
-  }, [inferProjectRefFromSupabaseUrl, profile?.analytics?.supabaseUrl, showAnalyticsModal]);
-
-  const runSupabaseSetup = useCallback(async () => {
-    if (!import.meta.env.DEV) return;
-    if (!profile) return;
-
-    setSupabaseSetupRunning(true);
-    setSupabaseSetupError(null);
-    setSupabaseSetupResult(null);
-
-    try {
-      const payload: any = {
-        mode: supabaseSetupMode,
-        supabaseUrl: profile.analytics?.supabaseUrl?.trim() || undefined,
-        projectRef: supabaseSetupProjectRef.trim() || undefined,
-        dbPassword: supabaseSetupDbPassword || undefined,
-        projectName: supabaseSetupProjectName.trim() || undefined,
-        region: supabaseSetupRegion.trim() || undefined,
-        adminToken: analyticsAdminToken.trim() || undefined,
-      };
-
-      const res = await fetch('/__openbento/supabase/setup', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const json = await res.json().catch(() => ({}));
-
-      if (!res.ok || !json?.ok) {
-        const message = typeof json?.error === 'string' ? json.error : 'Supabase setup failed.';
-        throw new Error(message);
-      }
-
-      setSupabaseSetupResult(json);
-
-      handleSetProfile((prev) => ({
-        ...prev,
-        analytics: {
-          ...(prev.analytics ?? {}),
-          enabled: true,
-          supabaseUrl: json.supabaseUrl || prev.analytics?.supabaseUrl || '',
-        },
-      }));
-
-      if (typeof json?.adminToken === 'string' && json.adminToken.trim()) {
-        setAnalyticsAdminToken(json.adminToken.trim());
-      }
-
-      setAnalyticsError(null);
-    } catch (e) {
-      const message = e instanceof Error ? e.message : 'Supabase setup failed.';
-      setSupabaseSetupError(message);
-    } finally {
-      setSupabaseSetupRunning(false);
-    }
-  }, [
-    analyticsAdminToken,
-    handleSetProfile,
-    profile,
-    supabaseSetupDbPassword,
-    supabaseSetupMode,
-    supabaseSetupProjectName,
-    supabaseSetupProjectRef,
-    supabaseSetupRegion,
-  ]);
-
-  const checkSupabaseStatus = useCallback(async () => {
-    if (!import.meta.env.DEV) return;
-    if (!profile) return;
-
-    setSupabaseSetupRunning(true);
-    setSupabaseSetupError(null);
-    setSupabaseSetupResult(null);
-
-    try {
-      const url = profile.analytics?.supabaseUrl?.trim() || '';
-      const projectRef = supabaseSetupProjectRef.trim() || (url ? inferProjectRefFromSupabaseUrl(url) : '');
-      if (!projectRef) throw new Error('Missing project ref (set it first).');
-
-      const endpoint = new URL('/__openbento/supabase/status', window.location.origin);
-      endpoint.searchParams.set('projectRef', projectRef);
-      const res = await fetch(endpoint.toString(), {
-        headers: { 'x-openbento-admin-token': analyticsAdminToken.trim() },
-      });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok || !json?.ok) {
-        const message = typeof json?.error === 'string' ? json.error : 'Status check failed.';
-        throw new Error(message);
-      }
-      setSupabaseSetupResult(json);
-    } catch (e) {
-      const message = e instanceof Error ? e.message : 'Status check failed.';
-      setSupabaseSetupError(message);
-    } finally {
-      setSupabaseSetupRunning(false);
-    }
-  }, [analyticsAdminToken, inferProjectRefFromSupabaseUrl, profile, supabaseSetupProjectRef]);
-
   useEffect(() => {
     try {
       sessionStorage.removeItem('openbento_analytics_admin_token');
@@ -828,13 +416,14 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
   }, []);
 
   const closeSidebar = () => {
+      pendingCell.current = null;
       setEditingBlockId(null);
       setIsSidebarOpen(false);
   };
 
   const getGridCellFromPointer = useCallback((clientX: number, clientY: number) => {
     const grid = gridRef.current;
-    if (!grid) return null;
+    if (!grid || window.matchMedia('(width < 768px)').matches) return null;
 
     const rect = grid.getBoundingClientRect();
     const style = window.getComputedStyle(grid);
@@ -914,7 +503,7 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
     const baseRow = movingDown ? edgeRow - sourceBlock.rowSpan + 1 : edgeRow;
 
     const clampedCol = clamp(baseCol, 1, GRID_COLS - neededCols + 1);
-    const clampedRow = Math.max(1, baseRow);
+    const clampedRow = clamp(baseRow, 1, MAX_GRID_ROW);
 
     return { col: clampedCol, row: clampedRow };
   };
@@ -935,7 +524,7 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
     const target = getDragTargetFromEvent(event, draggedBlock);
     if (!target) return;
 
-    setDragOverSlotIndex(target.col * 100 + target.row);
+    setDragOverSlotIndex(target.row * GRID_COLS + target.col);
     setDragOverBlockId(null);
   };
 
@@ -1007,28 +596,6 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
 
   const handleDrop = (_targetId: string, event: React.DragEvent) => {
     applyDropFromEvent(event);
-  };
-
-  const handleDropAtSlot = (slotIndex: number) => {
-    if (!draggedBlockId) {
-      handleDragEnd();
-      return;
-    }
-    const sourceIndex = blocks.findIndex(b => b.id === draggedBlockId);
-    if (sourceIndex === -1) {
-      handleDragEnd();
-      return;
-    }
-    
-    const newBlocks = [...blocks];
-    const [movedBlock] = newBlocks.splice(sourceIndex, 1);
-    
-    // Adjust target index if source was before target
-    const adjustedIndex = sourceIndex < slotIndex ? slotIndex - 1 : slotIndex;
-    newBlocks.splice(adjustedIndex, 0, movedBlock);
-    
-    handleSetBlocks(newBlocks);
-    handleDragEnd();
   };
 
   const handleResizeStart = useCallback(
@@ -1118,6 +685,9 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
     );
   }
 
+  const avatar = avatarSource(profile.avatarUrl);
+  const initial = Array.from(profile.name)[0];
+
   // Background style from profile settings
   const backgroundStyle: React.CSSProperties = profile.backgroundImage
     ? {
@@ -1131,7 +701,7 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
       : { backgroundColor: '#f9fafb' }; // default gray-50
 
   return (
-    <div className="min-h-screen flex font-sans overflow-x-hidden relative" style={backgroundStyle}>
+    <div className="relative flex min-h-screen overflow-x-clip font-sans" style={backgroundStyle}>
       {/* Background blur overlay */}
       {profile.backgroundImage && profile.backgroundBlur && profile.backgroundBlur > 0 && (
         <div
@@ -1144,144 +714,102 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
       )}
 
       {/* 1. MAIN PREVIEW CANVAS */}
-      <div className="flex-1 relative min-h-screen z-10">
+      <div className="relative min-h-screen min-w-0 flex-1">
         
         {/* Floating Navbar */}
-        <nav className="fixed top-4 left-4 right-4 z-40 pointer-events-none">
-           <div className="max-w-[1800px] mx-auto flex justify-between items-center">
-              
-              {/* Logo Pill */}
-              <div className="bg-white px-2 py-2 rounded-2xl shadow-sm border border-gray-200 flex gap-2 items-center pointer-events-auto select-none">
-                 {onBack && (
-                   <button onClick={onBack} className="w-9 h-9 bg-gray-900 text-white rounded-xl flex items-center justify-center hover:bg-black transition-colors shadow-sm" title="Back to Home">
-                      <Home size={16} />
-                   </button>
-                 )}
-                 <span className="font-bold text-gray-800 tracking-tight px-1">OpenBento</span>
-                 <div className="h-6 w-px bg-gray-200 mx-1"></div>
-                 {/* Profile Dropdown */}
-                 {activeBento && (
-                   <ProfileDropdown
-                     activeBentoId={activeBento.id}
-                     activeBentoName={activeBento.name}
-                     onBentoChange={handleBentoChange}
-                   />
-                 )}
-                 <div className="h-6 w-px bg-gray-200 mx-1"></div>
-                 <div className="flex bg-gray-100/80 p-1 rounded-xl gap-0.5">
-                     <button 
-                        onClick={() => setViewMode('desktop')}
-                        className={`p-2 rounded-lg transition-all ${viewMode === 'desktop' ? 'bg-white shadow-sm text-gray-900' : 'text-gray-400 hover:text-gray-600'}`}
-                     >
-                         <Monitor size={16}/>
-                     </button>
-                     <button 
-                        onClick={() => setViewMode('mobile')}
-                        className={`p-2 rounded-lg transition-all ${viewMode === 'mobile' ? 'bg-white shadow-sm text-gray-900' : 'text-gray-400 hover:text-gray-600'}`}
-                     >
-                         <Smartphone size={16}/>
-                     </button>
-                 </div>
+        <nav aria-label="Builder" className="sticky top-0 z-40 w-full bg-gray-50/95 p-2 backdrop-blur lg:pointer-events-none lg:bg-transparent lg:p-4 lg:backdrop-blur-none lg:[&>div>div]:pointer-events-auto">
+          <div className="mx-auto flex max-w-[1800px] flex-col items-center justify-between gap-2 lg:flex-row">
+            <div className="relative z-10 flex min-w-0 w-full items-center gap-1 rounded-2xl border border-gray-200 bg-white p-1 shadow-sm sm:gap-2 sm:px-2 lg:w-auto">
+              {onBack && (
+                <button onClick={onBack} disabled={unsaved} className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-gray-900 text-white" title="Back to Home">
+                  <Home size={16} />
+                </button>
+              )}
+              <span className="hidden px-1 font-bold tracking-tight text-gray-800 sm:inline">OpenBento</span>
+              {activeBento && (
+                <ProfileDropdown
+                  activeBentoId={activeBento.id}
+                  activeBentoName={activeBento.name}
+                  onBentoChange={handleBentoChange}
+                  disabled={unsaved}
+                />
+              )}
+              <div role="group" aria-label="Layout" className="ml-auto flex shrink-0 gap-0.5 rounded-xl bg-gray-100 p-1">
+                <button type="button" aria-label="Desktop layout" title="Desktop layout" aria-pressed={viewMode === 'desktop'}
+                  onClick={() => setViewMode('desktop')}
+                  className="rounded-lg p-2 text-gray-600 hover:bg-white/60 aria-pressed:bg-white aria-pressed:text-gray-900 aria-pressed:shadow-sm">
+                  <Monitor size={16} />
+                </button>
+                <button type="button" aria-label="Mobile layout" title="Mobile layout" aria-pressed={viewMode === 'mobile'}
+                  onClick={() => setViewMode('mobile')}
+                  className="rounded-lg p-2 text-gray-600 hover:bg-white/60 aria-pressed:bg-white aria-pressed:text-gray-900 aria-pressed:shadow-sm">
+                  <Smartphone size={16} />
+                </button>
               </div>
+            </div>
 
-              {/* Actions Pill */}
-              <div className="flex gap-2 pointer-events-auto">
-	                 <button 
-	                   onClick={() => setIsSidebarOpen(!isSidebarOpen)}
-	                   className="bg-white px-3.5 py-2 rounded-lg shadow-sm border border-gray-200 text-xs font-semibold text-gray-700 hover:bg-gray-50 transition-colors flex items-center gap-2"
-	                 >
-	                    {isSidebarOpen ? <Eye size={16}/> : <Layout size={16}/>}
-	                    <span className="hidden sm:inline">{isSidebarOpen ? 'Preview' : 'Edit'}</span>
-	                 </button>
-
-	                 <button
-	                   onClick={() => setShowSettingsModal(true)}
-	                   className="bg-white px-3.5 py-2 rounded-lg shadow-sm border border-gray-200 text-xs font-semibold text-gray-700 hover:bg-gray-50 transition-colors flex items-center gap-2"
-	                   title="Open settings"
-	                 >
-	                   <Settings size={16} />
-	                   <span className="hidden sm:inline">Settings</span>
-	                 </button>
-
-	                 {import.meta.env.DEV && (
-	                   <button
-                     onClick={() => {
-                      const previewPath = `${import.meta.env.BASE_URL}preview`;
-                      window.open(previewPath, '_blank', 'noopener,noreferrer');
-                     }}
-	                     className="bg-white px-3.5 py-2 rounded-lg shadow-sm border border-gray-200 text-xs font-semibold text-gray-700 hover:bg-gray-50 transition-colors flex items-center gap-2"
-	                     title="Open preview page"
-	                   >
-	                     <Globe size={16} />
-	                     <span className="hidden sm:inline">Preview</span>
-	                   </button>
-	                 )}
-
-	                 {import.meta.env.DEV && (
-	                   <a
-                     href={`${import.meta.env.BASE_URL}analytics`}
-	                     className="bg-white px-3.5 py-2 rounded-lg shadow-sm border border-gray-200 text-xs font-semibold text-gray-700 hover:bg-gray-50 transition-colors flex items-center gap-2"
-	                     title="View analytics dashboard"
-	                   >
-	                     <BarChart3 size={16} />
-	                     <span className="hidden sm:inline">Analytics</span>
-	                   </a>
-	                 )}
-                 
-                 {/* JSON Import/Export */}
-                 <div className="flex items-center gap-1 border-r border-gray-200 pr-3 mr-1">
-                   <button
-                     onClick={handleExportJSON}
-                     className="p-2 rounded-lg text-gray-500 hover:text-gray-900 hover:bg-gray-100 transition-colors"
-                     title="Export as JSON"
-                   >
-                     <FileDown size={16} />
-                   </button>
-                   <label className="p-2 rounded-lg text-gray-500 hover:text-gray-900 hover:bg-gray-100 transition-colors cursor-pointer" title="Import JSON">
-                     <Upload size={16} />
-                     <input
-                       type="file"
-                       accept=".json,application/json"
-                       onChange={handleImportJSON}
-                       className="hidden"
-                     />
-                   </label>
-                 </div>
-
-	                 <button
-	                   onClick={handleExport}
-	                   className="bg-gray-900 text-white px-4 py-2 rounded-lg shadow-sm hover:bg-black transition-colors text-xs font-semibold flex items-center gap-2"
-	                 >
-	                    <Download size={16} />
-	                    <span className="hidden sm:inline">Deploy</span>
-	                 </button>
-              </div>
-           </div>
+            <div className="flex min-w-0 w-full items-center justify-between gap-1 sm:justify-end sm:gap-2 lg:w-auto">
+              <button type="button" id="toggle-editor" aria-controls="block-editor" aria-expanded={isSidebarOpen}
+                aria-label={isSidebarOpen ? 'Close editor' : 'Edit'} title={isSidebarOpen ? 'Close editor' : 'Edit'}
+                onClick={() => isSidebarOpen ? closeSidebar() : setIsSidebarOpen(true)}
+                className="builder-tool">
+                {isSidebarOpen ? <Eye size={16} /> : <Layout size={16} />}
+                <span className="hidden sm:inline">{isSidebarOpen ? 'Close editor' : 'Edit'}</span>
+              </button>
+              <button type="button" onClick={() => { closeSidebar(); setShowSettingsModal(true); }}
+                className="builder-tool" aria-label="Open settings" title="Open settings">
+                <Settings size={16} /><span className="hidden sm:inline">Settings</span>
+              </button>
+              {import.meta.env.DEV && (
+                <>
+                  <a className="builder-tool" title="Open preview page" href={import.meta.env.BASE_URL + 'preview/'}
+                    target="_blank" rel="noopener noreferrer">
+                    <Globe size={16} /><span className="hidden sm:inline">Preview</span>
+                  </a>
+                  <a className="builder-tool" title="View analytics dashboard" href={import.meta.env.BASE_URL + 'analytics/'}>
+                    <BarChart3 size={16} /><span className="hidden sm:inline">Analytics</span>
+                  </a>
+                </>
+              )}
+              <button type="button" className="builder-tool" onClick={handleExportJSON} title="Export as JSON">
+                <FileDown size={16} />
+              </button>
+              <button type="button" className="builder-tool" disabled={unsaved} title="Import JSON"
+                onClick={() => importInput.current?.click()}>
+                <Upload size={16} />
+              </button>
+              <input ref={importInput} type="file" accept=".json,application/json" onChange={handleImportJSON} hidden />
+              <button type="button" onClick={handleExport} aria-label="Deploy" title="Deploy"
+                className="builder-tool border-gray-900 bg-gray-900 text-white hover:bg-black">
+                <Download size={16} /><span className="hidden sm:inline">Deploy</span>
+              </button>
+            </div>
+          </div>
         </nav>
 
         {/* LEFT: Profile Header (Fixed on Desktop) */}
         {viewMode === 'desktop' && (
-          <div className="hidden lg:flex fixed left-0 top-0 w-[420px] h-screen flex-col justify-center items-start px-12 z-10">
+          <div className="relative z-10 flex min-w-0 flex-col items-center px-4 py-6 lg:fixed lg:bottom-0 lg:left-0 lg:top-24 lg:w-[clamp(300px,30vw,420px)] lg:items-start lg:overflow-y-auto lg:px-8">
             <motion.div
               initial={{ opacity: 0, y: 20 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.5 }}
-              className="flex flex-col items-start text-left"
+              className="my-auto flex w-full min-w-0 flex-col items-center text-center [overflow-wrap:anywhere] lg:items-start lg:text-left"
             >
               {/* Avatar with inline upload and style options */}
-              <div className="relative group mb-8">
+              <div className="relative group mb-4 lg:mb-8">
                 <motion.div
                   whileHover={{ scale: 1.02 }}
                   className={getAvatarContainerClasses(profile.avatarStyle)}
                   style={getAvatarContainerStyle(profile.avatarStyle)}
                 >
-                  {profile.avatarUrl ? (
-                    <img src={profile.avatarUrl} alt={profile.name} className={getAvatarClasses(profile.avatarStyle)} />
+                  {avatar ? (
+                    <img src={avatar} alt={profile.name} className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-110" />
                   ) : (
-                    <div className="w-full h-full flex items-center justify-center text-gray-400 text-4xl font-bold">{profile.name.charAt(0)}</div>
+                    <div className="w-full h-full flex items-center justify-center bg-violet-100 text-violet-700 text-4xl font-bold">{initial}</div>
                   )}
                   {/* Overlay with action icons */}
-                  <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-3">
+                  <div className="absolute inset-0 flex items-center justify-center gap-1 bg-black/50 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 lg:gap-3">
                     {/* Upload/Change image button */}
                     <button
                       onClick={(e) => {
@@ -1326,18 +854,16 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
                     onBlur={saveNameEdit}
                     onKeyDown={handleNameKeyDown}
                     className="text-xl font-bold tracking-tight text-gray-900 bg-transparent border-b-2 border-violet-500 outline-none w-full leading-[1.1]"
-                    placeholder="Your name"
+                    placeholder="Your name" aria-label="Your name"
                   />
                 ) : (
-                  <div
-                    className="group cursor-pointer flex items-center gap-2"
-                    onClick={startEditingName}
-                  >
-                    <h1 className="text-xl font-bold tracking-tight text-gray-900 group-hover:text-violet-600 transition-colors leading-[1.1]">
-                      {profile.name}
-                    </h1>
-                    <Pencil size={16} className="text-gray-300 opacity-0 group-hover:opacity-100 transition-opacity" />
-                  </div>
+                  <h1 className="text-xl font-bold tracking-tight text-gray-900">
+                    <button type="button" onClick={startEditingName} title="Edit name"
+                      className="group flex w-full items-center justify-center gap-2 text-center leading-tight hover:text-violet-600 lg:justify-start lg:text-left">
+                      <span className="min-w-0">{profile.name || 'Your name'}</span>
+                      <Pencil aria-hidden="true" size={16} className="shrink-0 text-gray-400 lg:opacity-0 lg:group-hover:opacity-100 lg:group-focus-visible:opacity-100" />
+                    </button>
+                  </h1>
                 )}
 
                 {/* Inline Bio Editing */}
@@ -1350,16 +876,16 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
                     onKeyDown={handleBioKeyDown}
                     className="text-sm text-gray-600 font-medium leading-relaxed bg-transparent border-b-2 border-violet-500 outline-none w-full resize-none"
                     rows={3}
-                    placeholder="Write something about yourself..."
+                    placeholder="Write something about yourself..." aria-label="Bio"
                   />
                 ) : (
-                  <p
-                    className="group text-sm text-gray-500 font-medium leading-relaxed whitespace-pre-wrap cursor-pointer hover:text-gray-700 transition-colors flex items-start gap-2"
+                  <button type="button" title="Edit bio"
+                    className="group flex w-full items-start gap-2 whitespace-pre-wrap text-center text-sm font-medium leading-relaxed text-gray-600 transition-colors hover:text-gray-900 lg:text-left"
                     onClick={startEditingBio}
                   >
                     <span className="flex-1">{profile.bio || 'Click to add bio...'}</span>
-                    <Pencil size={14} className="text-gray-300 opacity-0 group-hover:opacity-100 transition-opacity mt-1 shrink-0" />
-                  </p>
+                    <Pencil aria-hidden="true" size={14} className="mt-1 shrink-0 text-gray-400 lg:opacity-0 lg:group-hover:opacity-100 lg:group-focus-visible:opacity-100" />
+                  </button>
                 )}
 
                 {/* Social icons row */}
@@ -1405,27 +931,24 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
             <div className={`max-w-[1600px] mx-auto`}>
 
                 {/* RIGHT: Grid (Scrollable or Mobile Frame) */}
-                <div className={`p-4 lg:p-12 pt-24 lg:pt-24 transition-all duration-300 ${viewMode === 'desktop' ? 'lg:ml-[420px]' : ''} ${viewMode === 'mobile' ? 'flex justify-center items-start min-h-screen bg-gray-100/50' : ''}`}>
+                <div className={`p-4 lg:p-8 transition-all duration-300 ${viewMode === 'desktop' ? 'lg:ml-[clamp(300px,30vw,420px)]' : ''} ${viewMode === 'mobile' ? 'flex justify-center items-start min-h-screen bg-gray-100/50' : ''}`}>
                     
                     {viewMode === 'mobile' ? (
                         /* MOBILE FRAME */
                         (() => {
                             // Sort blocks by grid position (row first, then column) for correct visual order
-                            const sortedMobileBlocks = [...blocks].sort((a, b) => {
-                                const aRow = a.gridRow ?? 999;
-                                const bRow = b.gridRow ?? 999;
-                                const aCol = a.gridColumn ?? 999;
-                                const bCol = b.gridColumn ?? 999;
-                                if (aRow !== bRow) return aRow - bRow;
-                                return aCol - bCol;
-                            });
-                            
+                            const sortedMobileBlocks = [...blocks].sort(byPosition);
+
                             return (
-                                <div className="mockup-phone border-gray-800 border-[14px] rounded-[3rem] h-[800px] w-[375px] shadow-2xl bg-white overflow-hidden relative">
+                                <div className="mockup-phone border-gray-800 border-[14px] rounded-[3rem] h-[min(800px,calc(100dvh-10rem))] min-h-60 w-full max-w-[375px] shadow-2xl bg-white overflow-hidden relative">
                                      <div className="absolute top-0 left-1/2 -translate-x-1/2 w-32 h-6 bg-gray-800 rounded-b-xl z-20"></div>
-                                     <div className="h-full w-full overflow-y-auto no-scrollbar pb-20 bg-[#F7F7F7]">
+                                     <div className="h-full w-full overflow-y-auto pb-20 bg-[#F7F7F7]">
                                         <div className="p-6 flex flex-col items-center text-center mt-8">
-                                            <img src={profile.avatarUrl} alt="Avatar" className="w-24 h-24 rounded-full mb-4 object-cover ring-2 ring-white shadow-lg"/>
+                                            {avatar ? (
+                                              <img src={avatar} alt="" className="w-24 h-24 rounded-full mb-4 object-cover ring-2 ring-white shadow-lg"/>
+                                            ) : (
+                                              <div className="mb-4 grid size-24 place-items-center rounded-full bg-violet-100 text-3xl font-bold text-violet-700">{initial}</div>
+                                            )}
                                             <h1 className="text-lg font-bold text-gray-900 leading-tight">{profile.name}</h1>
                                             <p className="text-xs text-gray-500 mt-1.5">{profile.bio}</p>
                                             {/* Social icons row in mobile */}
@@ -1476,6 +999,7 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
                                                     }}
                                                   >
                                                     <Block
+                                                        readOnly
                                                         block={block}
                                                         isSelected={false}
                                                         onEdit={() => {}}
@@ -1498,106 +1022,27 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
                         /* DESKTOP GRID - Fixed grid with explicit positioning */
                         <>
                             {(() => {
-                                // Auto-assign positions to blocks without explicit positions
-                                const occupiedCells = new Set<string>();
-                                const blocksWithPositions = blocks.map((block) => {
-                                    if (block.gridColumn !== undefined && block.gridRow !== undefined) {
-                                        // Mark cells as occupied
-                                        for (let c = block.gridColumn; c < block.gridColumn + Math.min(block.colSpan, GRID_COLS - block.gridColumn + 1); c++) {
-                                            for (let r = block.gridRow; r < block.gridRow + block.rowSpan; r++) {
-                                                occupiedCells.add(`${c}-${r}`);
-                                            }
-                                        }
-                                        return block;
-                                    }
-                                    return block;
-                                });
-
-                                // For blocks without positions, find next available spot
-                                let autoRow = 1;
-                                let autoCol = 1;
-                                const finalBlocks = blocksWithPositions.map((block) => {
-                                    if (block.gridColumn === undefined || block.gridRow === undefined) {
-                                        // Find next available position
-                                        while (true) {
-                                            let canPlace = true;
-                                            const neededCols = Math.min(block.colSpan, GRID_COLS);
-                                            
-                                            // Check if block fits at current position
-                                            for (let c = autoCol; c < autoCol + neededCols && canPlace; c++) {
-                                                for (let r = autoRow; r < autoRow + block.rowSpan && canPlace; r++) {
-                                                    if (c > GRID_COLS || occupiedCells.has(`${c}-${r}`)) {
-                                                        canPlace = false;
-                                                    }
-                                                }
-                                            }
-
-                                            if (canPlace) {
-                                                // Place block here
-                                                for (let c = autoCol; c < autoCol + neededCols; c++) {
-                                                    for (let r = autoRow; r < autoRow + block.rowSpan; r++) {
-                                                        occupiedCells.add(`${c}-${r}`);
-                                                    }
-                                                }
-                                                const placedBlock = { ...block, gridColumn: autoCol, gridRow: autoRow };
-                                                
-                                                // Move to next column
-                                                autoCol += neededCols;
-                                                if (autoCol > GRID_COLS) {
-                                                    autoCol = 1;
-                                                    autoRow++;
-                                                }
-                                                return placedBlock;
-                                            } else {
-                                                // Try next position
-                                                autoCol++;
-                                                if (autoCol > GRID_COLS) {
-                                                    autoCol = 1;
-                                                    autoRow++;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    return block;
-                                });
-
-                                // Calculate max row from blocks + add extra rows for new content
-                                let maxRow = 3;
-                                finalBlocks.forEach(b => {
-                                    if (b.gridRow !== undefined) {
-                                        maxRow = Math.max(maxRow, b.gridRow + b.rowSpan - 1);
-                                    }
-                                });
-                                const displayRows = maxRow + 3 + extraRows; // Add 3 extra rows + user-added rows
-
-                                // Generate empty cell placeholders
-                                const emptyCells: Array<{col: number, row: number}> = [];
-                                for (let row = 1; row <= displayRows; row++) {
-                                    for (let col = 1; col <= GRID_COLS; col++) {
-                                        if (!occupiedCells.has(`${col}-${row}`)) {
-                                            emptyCells.push({ col, row });
-                                        }
-                                    }
-                                }
-
-                                const handleDropOnCell = (event: React.DragEvent) => {
-                                    applyDropFromEvent(event);
-                                };
+                                // All state updates go through ensureBlocksHavePositions.
+                                const finalBlocks = stacked ? [...blocks].sort(byPosition) : blocks;
+                                const maxRow = blocks.reduce((last, block) =>
+                                  Math.max(last, (block.gridRow ?? 1) + block.rowSpan - 1), 3);
+                                const displayRows = Math.min(MAX_GRID_ROW, maxRow + 3 + extraRows);
+                                const atLimit = displayRows === MAX_GRID_ROW;
 
                                 const handleClickEmptyCell = (col: number, row: number) => {
                                     if (draggedBlockId) return;
                                     setEditingBlockId(null);
                                     setIsSidebarOpen(true);
-                                    sessionStorage.setItem('pendingBlockPosition', JSON.stringify({ col, row }));
+                                    pendingCell.current = { col, row };
                                 };
 
                                 return (
                                     <motion.main
-                                        ref={gridRef as any}
+                                        ref={gridRef}
                                         layout
-                                        className="grid gap-2 grid-cols-1 md:grid-cols-9"
+                                        className="editor-grid relative isolate grid grid-cols-1 gap-2 md:grid-cols-9"
                                         style={{
-                                            gridAutoRows: '64px', // Auto rows for scrollable content
+                                            gridAutoRows: stacked ? 'auto' : '64px',
                                         }}
                                     >
                                         {/* Render blocks with positions - later blocks have higher z-index for overlapping */}
@@ -1609,10 +1054,10 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
                                                 isSelected={editingBlockId === block.id}
                                                 isDragTarget={dragOverBlockId === block.id}
                                                 isDragging={draggedBlockId === block.id}
-                                                enableResize={viewMode === 'desktop'}
+                                                enableResize={!stacked}
                                                 isResizing={resizingBlockId === block.id}
                                                 onResizeStart={handleResizeStart}
-                                                onEdit={(b) => { setEditingBlockId(b.id); setIsSidebarOpen(true); }}
+                                                onEdit={(b) => { pendingCell.current = null; setEditingBlockId(b.id); setIsSidebarOpen(true); }}
                                                 onDelete={deleteBlock}
                                                 onDragStart={handleDragStart}
                                                 onDragEnter={handleDragEnter}
@@ -1624,50 +1069,34 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
                                         ))}
                                         </AnimatePresence>
 
-                                        {/* Empty cell drop zones */}
-                                        {emptyCells.map(({ col, row }) => (
-                                            <motion.div
-                                                key={`empty-${col}-${row}`}
-                                                initial={{ opacity: 0 }}
-                                                animate={{ opacity: 1 }}
-                                                style={{
-                                                    gridColumnStart: col,
-                                                    gridRowStart: row,
-                                                }}
-                                                onDragEnter={handleDragOverSlot}
-                                                onDragOver={handleDragOverSlot}
-                                                onDrop={handleDropOnCell}
-                                                onClick={() => handleClickEmptyCell(col, row)}
-                                                className={`border border-dashed rounded-md flex items-center justify-center transition-all duration-200 group cursor-pointer ${
-                                                    draggedBlockId
-                                                        ? dragOverSlotIndex === col * 100 + row
-                                                            ? 'border-violet-500 bg-violet-100 scale-[1.02]'
-                                                            : 'border-gray-300 bg-gray-50/50 hover:border-violet-400 hover:bg-violet-50'
-                                                        : 'border-gray-200 bg-gray-50/30 hover:border-gray-300 hover:bg-gray-100/50'
-                                                }`}
-                                            >
-                                                {draggedBlockId ? (
-                                                    <Plus size={14} className={dragOverSlotIndex === col * 100 + row ? 'text-violet-500' : 'text-gray-400'} />
-                                                ) : (
-                                                    <Plus size={12} className="text-gray-300 opacity-0 group-hover:opacity-100 transition-opacity" />
-                                                )}
-                                            </motion.div>
-                                        ))}
+                                        <GridGaps
+                                            grid={gridRef}
+                                            blocks={blocks}
+                                            fromRow={stacked ? maxRow + 1 : 1}
+                                            lastRow={displayRows}
+                                            stacked={stacked}
+                                            dragging={!!draggedBlockId}
+                                            highlighted={dragOverSlotIndex}
+                                            onSelect={handleClickEmptyCell}
+                                            onDragOver={handleDragOverSlot}
+                                            onDrop={applyDropFromEvent}
+                                        />
 
                                         {/* Add more rows button - spans full width at bottom */}
                                         <motion.button
                                             type="button"
+                                            disabled={atLimit}
                                             onClick={() => setExtraRows(prev => prev + 3)}
                                             style={{
                                                 gridColumn: '1 / -1',
-                                                gridRow: displayRows + 1,
+                                                gridRow: stacked ? 'auto' : Math.max(maxRow, displayRows) + 1,
                                             }}
                                             className="h-12 border-2 border-dashed border-gray-200 rounded-xl flex items-center justify-center gap-2 text-gray-400 hover:border-violet-400 hover:text-violet-500 hover:bg-violet-50/50 transition-all group"
                                             whileHover={{ scale: 1.01 }}
                                             whileTap={{ scale: 0.99 }}
                                         >
-                                            <Plus size={18} className="group-hover:rotate-90 transition-transform" />
-                                            <span className="text-sm font-medium">Add more rows</span>
+                                            {!atLimit && <Plus size={18} className="group-hover:rotate-90 transition-transform" />}
+                                            <span className="text-sm font-medium">{atLimit ? 'Row limit reached' : 'Add more rows'}</span>
                                         </motion.button>
                                     </motion.main>
                                 );
@@ -1704,12 +1133,25 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
             initial={{ opacity: 0, y: 20, scale: 0.9 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 10, scale: 0.9 }}
-            className="fixed bottom-6 right-6 z-50 flex items-center gap-2 px-4 py-2.5 bg-white rounded-full shadow-lg border border-gray-100"
+            className={'fixed bottom-3 right-3 z-50 flex max-w-[calc(100vw-1.5rem)] items-center gap-2 rounded-2xl border border-gray-100 bg-white px-4 py-2.5 shadow-lg' +
+              (unsaved ? '' : ' pointer-events-none')}
           >
-            {saveStatus === 'error' ? (
-              <div role="alert" className="flex items-center gap-2 text-sm text-red-700">
-                <AlertTriangle size={16} /> Not saved. Check browser storage.
-                <button className="underline" onClick={handleExportJSON}>Download JSON</button>
+            {unsaved ? (
+              <div role="alert" className="text-sm text-red-700">
+                <p className="flex items-center gap-2">
+                  <AlertTriangle size={16} className="shrink-0" />
+                  {saveStatus === 'conflict'
+                    ? 'This bento changed or was deleted in another tab. Your edits are still here.'
+                    : 'Not saved. Check browser storage.'}
+                </p>
+                <div className="mt-1 flex flex-wrap gap-x-4 font-medium">
+                  {saveStatus === 'conflict' ? (
+                    <button className="min-h-9 underline" onClick={saveCopy}>Save as copy</button>
+                  ) : (
+                    <button className="min-h-9 underline" onClick={() => setSaveAttempt(n => n + 1)}>Retry save</button>
+                  )}
+                  <button className="min-h-9 underline" onClick={handleExportJSON}>Download JSON</button>
+                </div>
               </div>
             ) : (
               <>
@@ -1720,7 +1162,7 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
                 >
                   <Check size={10} className="text-white" />
                 </motion.div>
-                <span className="text-sm font-medium text-gray-600">Saved</span>
+                <span role="status" className="text-sm font-medium text-gray-600">Saved</span>
               </>
             )}
           </motion.div>
@@ -1776,459 +1218,103 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
       <AvatarStyleModal
         isOpen={showAvatarStyleModal}
         onClose={() => setShowAvatarStyleModal(false)}
-        avatarUrl={profile.avatarUrl}
+        avatarUrl={avatar}
+        initial={initial}
         style={profile.avatarStyle || { shape: 'rounded', shadow: true, border: true, borderColor: '#ffffff', borderWidth: 4 }}
         onStyleChange={handleAvatarStyleChange}
       />
 
-      {/* 6. DEPLOY MODAL */}
-      <AnimatePresence>
-      {showDeployModal && (
-          <motion.div 
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
-          >
-	             <motion.div 
-	                initial={{ scale: 0.9, opacity: 0, y: 20 }}
-	                animate={{ scale: 1, opacity: 1, y: 0 }}
-	                exit={{ scale: 0.9, opacity: 0, y: 20 }}
-	                className="bg-white rounded-2xl shadow-2xl max-w-xl w-full overflow-hidden ring-1 ring-gray-900/5"
-	             >
-	                <div className="p-6 pb-4 flex justify-between items-start">
-	                   <div>
-	                       <div className="w-9 h-9 bg-green-100 rounded-full flex items-center justify-center text-green-700 mb-3">
-	                           <Share2 size={18}/>
-	                       </div>
-	                       <h2 className="text-base font-bold text-gray-900">Deploy</h2>
-	                       <p className="text-gray-500 mt-1 text-xs">
-	                         Download the package, then follow <code>DEPLOY.md</code> inside.
-	                       </p>
-	                   </div>
-	                   <button onClick={() => setShowDeployModal(false)} className="p-2 hover:bg-gray-100 rounded-full text-gray-500 transition-colors"><X size={20}/></button>
-	                </div>
-
-	                <div className="px-6 space-y-4 pb-2">
-	                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-	                    <div className="bg-gray-50 border border-gray-100 rounded-xl p-3 space-y-2">
-	                      <label className="text-xs font-bold text-gray-400 uppercase tracking-wider">
-	                        Deployment target
-	                      </label>
-	                      <select
-	                        value={deployTarget}
-	                        onChange={(e) => {
-	                          setDeployTarget(e.target.value as ExportDeploymentTarget);
-	                          setHasDownloadedExport(false);
-	                          setExportError(null);
-	                        }}
-	                        className="w-full bg-white border border-gray-200 rounded-xl px-3 py-2.5 focus:ring-2 focus:ring-black/5 focus:border-black focus:outline-none transition-all font-semibold text-gray-800"
-	                      >
-	                        <option value="vercel">Vercel</option>
-	                        <option value="netlify">Netlify</option>
-	                        <option value="docker">Docker (nginx)</option>
-	                        <option value="vps">VPS (nginx)</option>
-	                        <option value="heroku">Heroku</option>
-	                        <option value="github-pages">GitHub Pages</option>
-	                      </select>
-	                    </div>
-
-	                    <div className="bg-gray-50 p-3 rounded-xl border border-gray-100 flex gap-3 items-center">
-	                      <div className="bg-white p-2 rounded-full shadow-sm border border-gray-100 text-gray-700">
-	                        {isExporting ? (
-	                          <RefreshCw size={20} className="animate-spin" />
-	                        ) : hasDownloadedExport ? (
-	                          <Check size={20} className="text-green-600" />
-	                        ) : (
-	                          <Download size={20} />
-	                        )}
-	                      </div>
-	                      <div className="min-w-0">
-	                        <p className="font-semibold text-gray-900 text-sm leading-tight">
-	                          {isExporting ? 'Packaging…' : hasDownloadedExport ? 'Package downloaded' : 'Download package'}
-	                        </p>
-	                        <p className="text-gray-500 text-xs break-all">
-	                          <code>{`${profile.name.replace(/\s+/g, '-').toLowerCase()}-bento-${deployTarget}.zip`}</code>
-	                        </p>
-	                      </div>
-	                    </div>
-	                  </div>
-
-	                  {exportError && (
-	                    <div className="bg-red-50 border border-red-100 rounded-xl p-3 text-sm text-red-700 font-semibold">
-	                      {exportError}
-	                    </div>
-	                  )}
-	                </div>
-
-	                <div className="p-6 pt-4 border-t border-gray-100">
-	                  <div className="flex flex-col sm:flex-row gap-3">
-	                    <button
-	                      onClick={downloadExport}
-	                      disabled={isExporting}
-	                      className="w-full sm:flex-1 py-3 bg-gray-900 text-white rounded-xl font-bold hover:bg-black transition-colors disabled:opacity-60 disabled:cursor-not-allowed flex items-center justify-center gap-2"
-	                    >
-	                      {isExporting ? <RefreshCw size={16} className="animate-spin" /> : <Download size={16} />}
-	                      {hasDownloadedExport ? 'Download again' : 'Download package'}
-	                    </button>
-	                    <button
-	                      onClick={() => setShowDeployModal(false)}
-	                      className="w-full sm:flex-1 py-3 bg-white text-gray-900 rounded-xl font-bold border border-gray-200 hover:bg-gray-50 transition-colors"
-	                    >
-	                      Close
-	                    </button>
-	                  </div>
-	                </div>
-	             </motion.div>
-	          </motion.div>
-	      )}
-      </AnimatePresence>
-
-      {/* 5. ANALYTICS MODAL */}
-      <AnimatePresence>
-      {showAnalyticsModal && (
-          <motion.div 
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
-          >
-             <motion.div 
-                initial={{ scale: 0.95, opacity: 0, y: 16 }}
-                animate={{ scale: 1, opacity: 1, y: 0 }}
-                exit={{ scale: 0.95, opacity: 0, y: 16 }}
-                className="bg-white rounded-2xl shadow-2xl max-w-2xl w-full overflow-hidden ring-1 ring-gray-900/5"
-             >
-                <div className="p-6 pb-4 flex justify-between items-start border-b border-gray-100">
-                   <div>
-                       <div className="w-9 h-9 bg-violet-100 rounded-full flex items-center justify-center text-violet-700 mb-3">
-                           <BarChart3 size={18}/>
-                       </div>
-                       <h2 className="text-base font-bold text-gray-900">Analytics</h2>
-                       <p className="text-gray-500 mt-1 text-sm">
-                         Site ID: <span className="font-mono text-xs">{activeBento?.id || '—'}</span>
-                       </p>
+      {/* Export modal. Native dialog keeps tab focus and Escape in the active window. */}
+      <dialog ref={deployDialog} aria-labelledby="deploy-title" onCancel={() => setShowDeployModal(false)}
+        className="m-auto max-h-[calc(100dvh-1.5rem)] w-[calc(100%-1.5rem)] max-w-xl overflow-y-auto rounded-2xl bg-white text-gray-900 shadow-2xl backdrop:bg-black/60">
+        {showDeployModal && (
+          <div>
+            <div className="p-4 sm:p-6 pb-4 flex justify-between items-start">
+               <div>
+                   <div className="w-9 h-9 bg-green-100 rounded-full flex items-center justify-center text-green-700 mb-3">
+                       <Share2 size={18}/>
                    </div>
-                   <button onClick={() => setShowAnalyticsModal(false)} className="p-2 hover:bg-gray-100 rounded-full text-gray-500 transition-colors"><X size={20}/></button>
+                   <h2 id="deploy-title" className="text-base font-bold text-gray-900">Deploy</h2>
+                   <p className="text-gray-500 mt-1 text-xs">
+                     Download the package, then follow <code>DEPLOY.md</code> inside.
+                   </p>
+               </div>
+               <button aria-label="Close deployment dialog" onClick={() => setShowDeployModal(false)} className="p-2 hover:bg-gray-100 rounded-full text-gray-500 transition-colors"><X size={20}/></button>
+            </div>
+
+            <div className="px-6 space-y-4 pb-2">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className="bg-gray-50 border border-gray-100 rounded-xl p-3 space-y-2">
+                  <label htmlFor="deploy-target" className="text-xs font-bold uppercase tracking-wider text-gray-600">
+                    Deployment target
+                  </label>
+                  <select id="deploy-target"
+                    value={deployTarget}
+                    onChange={(e) => {
+                      setDeployTarget(e.target.value as ExportDeploymentTarget);
+                      setHasDownloadedExport(false);
+                      setExportError(null);
+                    }}
+                    className="min-w-0 w-full bg-white border border-gray-200 rounded-xl px-3 py-2.5 focus:ring-2 focus:ring-black/5 focus:border-black focus:outline-none transition-all font-semibold text-gray-800"
+                  >
+                    <option value="vercel">Vercel</option>
+                    <option value="netlify">Netlify</option>
+                    <option value="docker">Docker (nginx)</option>
+                    <option value="vps">VPS (nginx)</option>
+                    <option value="heroku">Heroku</option>
+                    <option value="github-pages">GitHub Pages</option>
+                  </select>
                 </div>
 
-                <div className="p-6 pt-4 space-y-5 max-h-[70vh] overflow-y-auto">
-                  <div className="bg-gray-50 border border-gray-100 rounded-xl p-3 space-y-3">
-                    <div className="flex items-start justify-between gap-4">
-                      <div className="min-w-0">
-                        <p className="text-xs font-bold text-gray-400 uppercase tracking-wider">Supabase</p>
-                        <p className="text-xs text-gray-500 mt-1">
-                          URL is used for tracking + dashboard. Analytics is enabled on export when the URL is set.
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          handleSetProfile((prev) => ({
-                            ...prev,
-                            analytics: {
-                              ...(prev.analytics ?? {}),
-                              enabled: !(prev.analytics?.enabled ?? false),
-                            },
-                          }))
-                        }
-                        className={`relative inline-flex h-7 w-12 items-center rounded-full transition-colors ${
-                          profile.analytics?.enabled ? 'bg-gray-900' : 'bg-gray-200'
-                        }`}
-                        aria-pressed={!!profile.analytics?.enabled}
-                        aria-label="Toggle analytics"
-                      >
-                        <span
-                          className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
-                            profile.analytics?.enabled ? 'translate-x-6' : 'translate-x-1'
-                          }`}
-                        />
-                      </button>
-                    </div>
-
-                    <div className="flex flex-col sm:flex-row gap-3">
-                      <input
-                        type="text"
-                        value={profile.analytics?.supabaseUrl || ''}
-                        onChange={(e) =>
-                          handleSetProfile((prev) => ({
-                            ...prev,
-                            analytics: {
-                              ...(prev.analytics ?? {}),
-                              supabaseUrl: e.target.value,
-                            },
-                          }))
-                        }
-                        className="flex-1 bg-white border border-gray-200 rounded-xl p-2.5 focus:ring-2 focus:ring-black/5 focus:border-black focus:outline-none transition-all font-medium text-gray-700"
-                        placeholder="https://xxxx.supabase.co"
-                      />
-                      {import.meta.env.DEV && (
-                        <button
-                          type="button"
-                          onClick={() => setSupabaseSetupOpen((v) => !v)}
-                          className="px-3 py-2 rounded-xl bg-white border border-gray-200 text-xs font-bold text-gray-700 hover:bg-gray-50 transition-colors"
-                        >
-                          {supabaseSetupOpen ? 'Hide setup' : 'Setup (Dev)'}
-                        </button>
-                      )}
-                    </div>
-
-                    {import.meta.env.DEV && supabaseSetupOpen && (
-                      <div className="pt-2 space-y-3">
-                        <div className="flex flex-wrap gap-2">
-                          <button
-                            type="button"
-                            onClick={() => setSupabaseSetupMode('existing')}
-                            className={`px-3 py-2 rounded-xl text-xs font-bold border transition-colors ${
-                              supabaseSetupMode === 'existing'
-                                ? 'bg-gray-900 text-white border-gray-900'
-                                : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
-                            }`}
-                          >
-                            Existing project
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setSupabaseSetupMode('create')}
-                            className={`px-3 py-2 rounded-xl text-xs font-bold border transition-colors ${
-                              supabaseSetupMode === 'create'
-                                ? 'bg-gray-900 text-white border-gray-900'
-                                : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
-                            }`}
-                          >
-                            Create project
-                          </button>
-                        </div>
-
-                        {supabaseSetupMode === 'existing' ? (
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                            <div>
-                              <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-2">
-                                Project ref
-                              </label>
-                              <input
-                                value={supabaseSetupProjectRef}
-                                onChange={(e) => setSupabaseSetupProjectRef(e.target.value)}
-                                className="w-full bg-white border border-gray-200 rounded-xl p-2.5 text-sm font-medium text-gray-700 focus:ring-2 focus:ring-black/5 focus:border-black focus:outline-none transition-all"
-                                placeholder="xxxx"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-2">
-                                DB password
-                              </label>
-                              <input
-                                type="password"
-                                value={supabaseSetupDbPassword}
-                                onChange={(e) => setSupabaseSetupDbPassword(e.target.value)}
-                                className="w-full bg-white border border-gray-200 rounded-xl p-2.5 text-sm font-medium text-gray-700 focus:ring-2 focus:ring-black/5 focus:border-black focus:outline-none transition-all"
-                                placeholder="••••••••••••"
-                              />
-                            </div>
-                          </div>
-                        ) : (
-                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                            <div className="sm:col-span-2">
-                              <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-2">
-                                Project name (optional)
-                              </label>
-                              <input
-                                value={supabaseSetupProjectName}
-                                onChange={(e) => setSupabaseSetupProjectName(e.target.value)}
-                                className="w-full bg-white border border-gray-200 rounded-xl p-2.5 text-sm font-medium text-gray-700 focus:ring-2 focus:ring-black/5 focus:border-black focus:outline-none transition-all"
-                                placeholder={`openbento-analytics-${new Date().getFullYear()}`}
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-2">
-                                Region
-                              </label>
-                              <input
-                                value={supabaseSetupRegion}
-                                onChange={(e) => setSupabaseSetupRegion(e.target.value)}
-                                className="w-full bg-white border border-gray-200 rounded-xl p-2.5 text-sm font-medium text-gray-700 focus:ring-2 focus:ring-black/5 focus:border-black focus:outline-none transition-all"
-                                placeholder="eu-west-1"
-                              />
-                            </div>
-                            <div className="sm:col-span-3">
-                              <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-2">
-                                DB password (optional)
-                              </label>
-                              <input
-                                type="password"
-                                value={supabaseSetupDbPassword}
-                                onChange={(e) => setSupabaseSetupDbPassword(e.target.value)}
-                                className="w-full bg-white border border-gray-200 rounded-xl p-2.5 text-sm font-medium text-gray-700 focus:ring-2 focus:ring-black/5 focus:border-black focus:outline-none transition-all"
-                                placeholder="Leave empty to auto-generate"
-                              />
-                            </div>
-                          </div>
-                        )}
-
-                        <div className="flex flex-wrap items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={runSupabaseSetup}
-                            disabled={supabaseSetupRunning}
-                            className="px-3 py-2 rounded-xl bg-gray-900 text-white text-xs font-bold hover:bg-black disabled:opacity-60 disabled:cursor-not-allowed"
-                          >
-                            {supabaseSetupRunning ? 'Running…' : 'Setup & verify'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={checkSupabaseStatus}
-                            disabled={supabaseSetupRunning}
-                            className="px-3 py-2 rounded-xl bg-white border border-gray-200 text-xs font-bold text-gray-700 hover:bg-gray-50 disabled:opacity-60 disabled:cursor-not-allowed"
-                          >
-                            Check status
-                          </button>
-                          <span className="text-[11px] text-gray-400">
-                            Uses Supabase CLI locally (requires <code>supabase login</code>).
-                          </span>
-                        </div>
-
-                        {supabaseSetupError && (
-                          <div className="bg-red-50 border border-red-100 rounded-xl p-3 text-xs text-red-700 font-semibold">
-                            {supabaseSetupError}
-                          </div>
-                        )}
-
-                        {supabaseSetupResult?.generatedDbPassword && (
-                          <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900">
-                            <p className="font-bold">Generated DB password (save it):</p>
-                            <p className="font-mono break-all mt-1">{supabaseSetupResult.generatedDbPassword}</p>
-                          </div>
-                        )}
-
-                        {supabaseSetupResult?.checks && (
-                          <div className="bg-white border border-gray-200 rounded-xl p-3">
-                            <p className="text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-2">Status</p>
-                            <div className="space-y-1.5 text-xs">
-                              {Object.entries(supabaseSetupResult.checks as Record<string, any>).map(([key, value]) => (
-                                <div key={key} className="flex items-center justify-between gap-3">
-                                  <span className="font-mono text-gray-600">{key}</span>
-                                  <span className={`font-bold ${(value as any)?.ok ? 'text-green-700' : 'text-red-700'}`}>
-                                    {(value as any)?.ok ? 'OK' : 'FAIL'}
-                                  </span>
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-                      </div>
+                <div className="bg-gray-50 p-3 rounded-xl border border-gray-100 flex gap-3 items-center">
+                  <div className="bg-white p-2 rounded-full shadow-sm border border-gray-100 text-gray-700">
+                    {isExporting ? (
+                      <RefreshCw size={20} className="animate-spin" />
+                    ) : hasDownloadedExport ? (
+                      <Check size={20} className="text-green-600" />
+                    ) : (
+                      <Download size={20} />
                     )}
                   </div>
-
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                    <div className="md:col-span-2 bg-gray-50 border border-gray-100 rounded-xl p-3 space-y-3">
-                      <div className="flex items-center justify-between gap-3">
-                        <label className="text-xs font-bold text-gray-400 uppercase tracking-wider">Admin Token</label>
-                        <button
-                          onClick={fetchAnalytics}
-                          disabled={isLoadingAnalytics}
-                          className="px-3 py-2 rounded-xl bg-gray-900 text-white text-xs font-bold hover:bg-black disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
-                        >
-                          <RefreshCw size={14} className={isLoadingAnalytics ? 'animate-spin' : ''} />
-                          Refresh
-                        </button>
-                      </div>
-                      <input
-                        type="password"
-                        value={analyticsAdminToken}
-                        onChange={(e) => setAnalyticsAdminToken(e.target.value)}
-                        placeholder="OPENBENTO_ANALYTICS_ADMIN_TOKEN"
-                        className="w-full bg-white border border-gray-200 rounded-xl p-2.5 focus:ring-2 focus:ring-black/5 focus:border-black focus:outline-none transition-all font-medium text-gray-700"
-                      />
-                      <div className="flex items-center gap-3">
-                        <label className="text-xs font-bold text-gray-400 uppercase tracking-wider">Range</label>
-                        <select
-                          value={analyticsDays}
-                          onChange={(e) => setAnalyticsDays(Number(e.target.value))}
-                          className="bg-white border border-gray-200 rounded-xl px-3 py-2 text-sm font-semibold text-gray-700"
-                        >
-                          <option value={7}>Last 7 days</option>
-                          <option value={30}>Last 30 days</option>
-                          <option value={90}>Last 90 days</option>
-                        </select>
-                        {analyticsData?.sampled && (
-                          <span className="ml-auto inline-flex items-center gap-2 text-xs font-semibold text-amber-700 bg-amber-50 border border-amber-200 rounded-full px-3 py-1">
-                            <AlertTriangle size={14} />
-                            Sampled
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-[11px] text-gray-400">
-                        This dashboard reads from the <code>openbento-analytics-admin</code> Edge Function using your admin token.
-                      </p>
-                    </div>
-
-                    <div className="bg-white border border-gray-100 rounded-xl p-3">
-                      <p className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-3">Totals</p>
-                      <div className="space-y-3">
-                        <div className="flex items-center justify-between">
-                          <span className="text-sm font-semibold text-gray-700">Page views</span>
-                          <span className="text-sm font-bold text-gray-900">{analyticsData?.totals?.pageViews ?? '—'}</span>
-                        </div>
-                        <div className="flex items-center justify-between">
-                          <span className="text-sm font-semibold text-gray-700">Clicks</span>
-                          <span className="text-sm font-bold text-gray-900">{analyticsData?.totals?.clicks ?? '—'}</span>
-                        </div>
-                      </div>
-                    </div>
+                  <div className="min-w-0">
+                    <p className="font-semibold text-gray-900 text-sm leading-tight">
+                      {isExporting ? 'Packaging…' : hasDownloadedExport ? 'Package downloaded' : 'Download package'}
+                    </p>
+                    <p className="text-gray-500 text-xs break-all">
+                      <code>{`${profile.name.replace(/\s+/g, '-').toLowerCase()}-bento-${deployTarget}.zip`}</code>
+                    </p>
                   </div>
-
-                  {analyticsError && (
-                    <div className="bg-red-50 border border-red-100 rounded-xl p-3 text-sm text-red-700 font-semibold">
-                      {analyticsError}
-                    </div>
-                  )}
-
-                  {analyticsData && !analyticsError && (
-                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                      <div className="bg-white border border-gray-100 rounded-xl p-3">
-                        <p className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-3">Top destinations</p>
-                        <div className="space-y-2">
-                          {(analyticsData.topDestinations || []).length === 0 ? (
-                            <p className="text-sm text-gray-400">No clicks yet.</p>
-                          ) : (
-                            analyticsData.topDestinations.map((d: any) => (
-                              <div key={d.key} className="flex items-start justify-between gap-4">
-                                <p className="text-xs font-mono text-gray-700 break-all">{d.key}</p>
-                                <span className="text-xs font-bold text-gray-900 shrink-0">{d.clicks}</span>
-                              </div>
-                            ))
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="bg-white border border-gray-100 rounded-xl p-3">
-                        <p className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-3">Top referrers</p>
-                        <div className="space-y-2">
-                          {(analyticsData.topReferrers || []).length === 0 ? (
-                            <p className="text-sm text-gray-400">No referrers yet.</p>
-                          ) : (
-                            analyticsData.topReferrers.map((r: any) => (
-                              <div key={r.host} className="flex items-center justify-between gap-4">
-                                <p className="text-xs font-mono text-gray-700 break-all">{r.host}</p>
-                                <span className="text-xs font-bold text-gray-900 shrink-0">{r.pageViews}</span>
-                              </div>
-                            ))
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  )}
                 </div>
+              </div>
 
-                <div className="p-6 pt-4 border-t border-gray-100">
-                    <button onClick={() => setShowAnalyticsModal(false)} className="w-full py-3 bg-gray-900 text-white rounded-xl font-bold hover:bg-black transition-colors">
-                        Close
-                    </button>
+              {exportError && (
+                <div role="alert" className="bg-red-50 border border-red-100 rounded-xl p-3 text-sm text-red-700 font-semibold">
+                  {exportError}
                 </div>
-             </motion.div>
-          </motion.div>
-      )}
-      </AnimatePresence>
+              )}
+            </div>
+
+            <div className="p-4 sm:p-6 pt-4 border-t border-gray-100">
+              <div className="flex flex-col sm:flex-row gap-3">
+                <button
+                  onClick={downloadExport}
+                  disabled={isExporting}
+                  className="w-full sm:flex-1 py-3 bg-gray-900 text-white rounded-xl font-bold hover:bg-black transition-colors disabled:opacity-60 disabled:cursor-not-allowed flex items-center justify-center gap-2"
+                >
+                  {isExporting ? <RefreshCw size={16} className="animate-spin" /> : <Download size={16} />}
+                  {hasDownloadedExport ? 'Download again' : 'Download package'}
+                </button>
+                <button
+                  onClick={() => setShowDeployModal(false)}
+                  className="w-full sm:flex-1 py-3 bg-white text-gray-900 rounded-xl font-bold border border-gray-200 hover:bg-gray-50 transition-colors"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </dialog>
 
     </div>
   );

@@ -3,6 +3,7 @@ import type { AvatarStyle, BlockData, SavedBento } from '../types';
 import { generatePreviewSrcDoc } from '../services/exportService';
 import { getBento, getActiveBentoId } from '../services/storageService';
 import Block from './Block';
+import { avatarSource } from '../constants';
 import { buildSocialUrl, formatFollowerCount, getSocialPlatformOption } from '../socialPlatforms';
 
 const PreviewPage: React.FC = () => {
@@ -47,7 +48,7 @@ const PreviewPage: React.FC = () => {
     const styles: React.CSSProperties = {};
 
     if (s.border) {
-      styles.border = `${s.borderWidth || 4}px solid ${s.borderColor || '#ffffff'}`;
+      styles.border = `${s.borderWidth ?? 4}px solid ${s.borderColor || '#ffffff'}`;
     }
 
     return styles;
@@ -70,6 +71,7 @@ const PreviewPage: React.FC = () => {
   }
 
   const profile = bento.data.profile;
+  const avatar = avatarSource(profile.avatarUrl);
   const blocks = bento.data.blocks;
   const noop = () => {};
   const noopId = (_id: string) => {};
@@ -144,13 +146,13 @@ const PreviewPage: React.FC = () => {
             profile.avatarStyle?.shape === 'circle' ? 'rounded-full' :
             profile.avatarStyle?.shape === 'square' ? 'rounded-none' : 'rounded-xl'
           } ${profile.avatarStyle?.shadow ? 'shadow-lg' : ''}`}
-            style={profile.avatarStyle?.border ? { border: `${profile.avatarStyle.borderWidth || 3}px solid ${profile.avatarStyle.borderColor || '#ffffff'}` } : undefined}
+            style={profile.avatarStyle?.border ? { border: `${profile.avatarStyle.borderWidth ?? 3}px solid ${profile.avatarStyle.borderColor || '#ffffff'}` } : undefined}
           >
-            {profile.avatarUrl ? (
-              <img src={profile.avatarUrl} alt={profile.name} className="w-full h-full object-cover" />
+            {avatar ? (
+              <img src={avatar} alt={profile.name} className="w-full h-full object-cover" />
             ) : (
               <div className="w-full h-full bg-gray-200 flex items-center justify-center text-gray-500 text-lg font-bold">
-                {profile.name.charAt(0)}
+                {Array.from(profile.name)[0]}
               </div>
             )}
           </div>
@@ -172,11 +174,11 @@ const PreviewPage: React.FC = () => {
           <div className="flex flex-col items-start text-left">
             <div className="relative group mb-8">
               <div className={getAvatarContainerClasses(profile.avatarStyle)} style={getAvatarContainerStyle(profile.avatarStyle)}>
-                {profile.avatarUrl ? (
-                  <img src={profile.avatarUrl} alt={profile.name} className={getAvatarClasses(profile.avatarStyle)} />
+                {avatar ? (
+                  <img src={avatar} alt={profile.name} className={getAvatarClasses(profile.avatarStyle)} />
                 ) : (
                   <div className="w-full h-full flex items-center justify-center text-gray-400 text-4xl font-bold">
-                    {profile.name.charAt(0)}
+                    {Array.from(profile.name)[0]}
                   </div>
                 )}
               </div>
